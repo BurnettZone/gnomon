@@ -251,6 +251,8 @@ SCREEN_MARKERS = (
     (DIALOG_PERMISSION, ("yes,anddon'taskagain",)),
 )
 _FLAT_KEEP = 8192
+#: box-up-after-release is logged when a box (or UNKNOWN) follows a release by no more than this many seconds
+_BOX_RELEASE_LOG_WINDOW = 10.0
 #: a transcript that grows at or after (countdown end minus this) counts as the countdown running out
 _TIMEOUT_TOLERANCE_S = 1.0
 #: how much of the stripped screen tail the terminal thread copies for the alert worker (a slice, no matching)
@@ -286,8 +288,19 @@ class ModalGuard:
                  on_event: Optional[Callable[..., Any]] = None,
                  wall: Callable[[], float] = time.time,
                  close_margin: float = CLOSE_MARGIN_SECONDS,
-                 waiting: Optional[Any] = None) -> None:
+                 waiting: Optional[Any] = None,
+                 box: Optional[Any] = None,
+                 box_notice: Optional[Callable[[str], None]] = None) -> None:
         self._wall = wall
+        #: (flag ``box_by_screen``, a security flag, default OFF): a :class:`~gnomon.harness.box_screen.BoxScreen` when (and
+        #: only when) the flag is ON, else ``None``: with ``None`` NOTHING below changes (``feed`` and ``check`` take the old path
+        #: byte for byte, no box_screen import, no pyte). With a screen, the PERMISSION kind is answered from the rendered screen.
+        self._box = box
+        self._box_notice = box_notice
+        self._box_episode = 0
+        self._box_unknown_open = False
+        self._box_last_state: Optional[str] = None
+        self._box_release_logged = False
         #: a ``waiting_alert.WaitingHooks`` when (and only when) the flag ``waiting_on_operator_alert`` is ON, else
         #: ``None``: with ``None`` no second tail is kept, no event is added and ``check`` takes the old path (flag-OFF identity).
         self._w = waiting
@@ -423,6 +436,8 @@ class ModalGuard:
         self.feed(data)
 
     def feed(self, data: bytes) -> None:
+        if self._box is not None:
+            self._box_feed(data)      # the screen reader sees every chunk; the old bridge below still runs unchanged
         raw = self._raw_carry + data
         cut = raw.rfind(b"\x1b")  # carry an unfinished escape sequence to the next chunk
         if cut != -1 and cut > len(raw) - 24 and not _ANSI.match(raw, cut):
@@ -467,6 +482,8 @@ class ModalGuard:
 
     # -- the answer -----------------------------------------------------------------------------
     def check(self) -> Optional[str]:
+        if self._box is not None:
+            return self._check_with_box()
         tool = self._transcript_modal()
         if tool:
             return tool
@@ -483,6 +500,83 @@ class ModalGuard:
         if self._open is not None:
             self._waiting_close(size0)
         return None
+
+    # -- the permission box read off the rendered screen (only ever reached when ``self._box`` is set) ---------
+    def _box_feed(self, data: bytes) -> None:
+        """Hand one chunk to the screen reader, then log the transitions. Never raises (the reader turns its own faults into
+        UNKNOWN; a fault in the logging is swallowed: provenance never breaks the guard)."""
+        try:
+            self._box.feed(data, self._clock())
+            self._box_observe()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _box_observe(self) -> None:
+        """Log what the screen reader's state did since the last look: entering UNKNOWN (one record and one terminal line per
+        entry, cause code only, never screen text) and a box (or UNKNOWN) that follows a release within 10 s."""
+        now = self._clock()
+        rd = self._box.read(now)
+        prev, self._box_last_state = self._box_last_state, rd.state
+        if rd.state == "unknown":
+            if not self._box_unknown_open:
+                self._box_unknown_open = True
+                self._box_episode += 1
+                self._event("box-unknown", cause=rd.cause, episode=self._box_episode, ts=self._wall())
+                if self._box_notice is not None:
+                    try:
+                        self._box_notice(f"HOLD: Gnomon cannot tell whether a permission box is up here (cause: {rd.cause}); "
+                                         "harness text is held until it can. If no box is up, resizing this terminal window makes the agent's "
+                                         "screen repaint and releases the hold.")
+                    except Exception:  # noqa: BLE001
+                        pass
+        else:
+            self._box_unknown_open = False
+        if rd.state != "notup" and prev == "notup":
+            left = self._box.released_at
+            if left != float("-inf"):
+                gap = now - left
+                if 0 <= gap <= _BOX_RELEASE_LOG_WINDOW:
+                    self._event("box-up-after-release", gap_s=round(gap, 3), episode=self._box_episode, ts=self._wall())
+
+    def hold_cause(self) -> Optional[str]:
+        """The cause code of the hold the screen reader contributes now (``box-up``, ``renderer-error``, ``size``, ``sync-open``,
+        ``partial-shape``), else ``None``. The alert's cause is ``other-hold`` when this is ``None`` and something is still held."""
+        if self._box is None:
+            return None
+        try:
+            rd = self._box.read(self._clock())
+        except Exception:  # noqa: BLE001
+            return "renderer-error"
+        if rd.state in ("up", "unknown"):
+            return rd.cause
+        if rd.state == "notup" and not self._box.may_write(self._clock()):
+            return "box-up"       # the 3 s after a box left: still held, counted as the box
+        return None
+
+    def _check_with_box(self) -> Optional[str]:
+        """``check`` with the screen reader on. The transcript leg and the AskUserQuestion / ExitPlanMode hints are as before; the
+        PERMISSION kind is answered from the rendered screen: UP and UNKNOWN hold, and a NOT UP answer still holds until the
+        screen has shown no box for the clear wait. A permission-kind screen HINT is kept only as bookkeeping (the waiting alert,
+ still reads it), it never holds on its own."""
+        tool = self._transcript_modal()
+        if tool:
+            return tool
+        h = self._hint
+        if h is not None:
+            kind, seen, size0 = h
+            if self._clock() - seen <= self._window or (size0 is not None and self._size() == size0):
+                if kind != DIALOG_PERMISSION:
+                    return f"{kind} (screen)"
+            else:
+                self._hint = None
+                if self._open is not None:
+                    self._waiting_close(size0)
+        try:
+            self._box_observe()
+            held = not self._box.may_write(self._clock())
+        except Exception:  # noqa: BLE001 - an unreadable screen reader holds (fail closed)
+            held = True
+        return f"{DIALOG_PERMISSION} (screen)" if held else None
 
     # -- the waiting-on-operator alert (only ever reached when ``self._w`` is set) ---------------------------
     def _flat_and_plain(self, raw: bytes) -> str:

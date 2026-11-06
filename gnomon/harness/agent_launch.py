@@ -187,9 +187,10 @@ class LaunchLedger:
         return len(self._slots)
 
     def context(self) -> Dict[str, Any]:
-        return {"ok": True, "instance_id": self.instance_id, "session_dir": self.session_dir,
-                "depth": self.depth, "enabled": self.enabled, "max_depth": self.max_depth,
-                "max_children": self.max_children, "live_children": self.live_count()}
+        ctx = {"ok": True, "instance_id": self.instance_id, "session_dir": self.session_dir,
+               "depth": self.depth, "enabled": self.enabled, "max_depth": self.max_depth,
+               "max_children": self.max_children, "live_children": self.live_count()}
+        return ctx
 
     def _record(self, **fields: Any) -> None:
         if self._gate is not None:

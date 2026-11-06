@@ -121,12 +121,14 @@ class ListenerProbe:
 
     def _run(self, args: List[str]) -> str:
         try:
-            r = subprocess.run([_lsof(), "-nP", "-F", "pcn", *args], capture_output=True, text=True,
+            r = subprocess.run([_lsof(), "-nP", "-w", "-F", "pcn", *args], capture_output=True, text=True,
                                timeout=PROBE_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             raise ProbeError("lsof timed out")
         except OSError as exc:
             raise ProbeError(f"lsof failed to run: {exc}")
+        # -w: a mounted Time Machine smbfs volume makes lsof print WARNING lines and exit 1; warnings are not errors
+        # (man lsof: -w suppresses warning messages only; a real error such as an illegal option is still printed)
         # lsof exits 1 when it finds nothing; that is an answer ("no listener"), not a fault
         if r.returncode not in (0, 1):
             raise ProbeError(f"lsof exited {r.returncode}: {r.stderr.strip()[:200]}")

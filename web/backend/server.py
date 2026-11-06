@@ -22,8 +22,8 @@ Design intent ("thin browser client over the services / hub surface"):
   as the CTk shell does, so a launched session wires the live hub URL and the
   live-sessions view can read the hub's per-session context %.
 
-Run:  ``python -m uvicorn backend.server:app`` from ``~/gnomon/web`` (or
-``python ~/gnomon/web/backend/server.py``). See ``web/README.md``.
+Run:  ``python -m gnomon.web_entry`` from ``~/gnomon`` (the deployed form, which applies the network-access bind rules; a bare
+``python -m uvicorn backend.server:app --app-dir web`` still serves loopback-only for development). See ``web/README.md``.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ _PROJECT_ROOT = os.path.dirname(_WEB_DIR)                        # .../gnomon
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from fastapi import FastAPI, HTTPException, Request              # noqa: E402
+from fastapi import Depends, FastAPI, HTTPException, Request              # noqa: E402
 from fastapi.concurrency import run_in_threadpool                # noqa: E402
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles                      # noqa: E402
@@ -57,6 +57,8 @@ from pydantic import BaseModel                                   # noqa: E402
 from gnomon.app.controller import Controller              # noqa: E402
 from gnomon.app.config_controller import ConfigController  # noqa: E402
 from gnomon import flags as flags                      # noqa: E402
+from gnomon import netaccess as netaccess_mod                # noqa: E402  (Team Room S1a A1: the one host set, the header note)
+from gnomon import netseam                              # noqa: E402  (Team Room S1a A2: Host set + Origin checks + listener)
 from gnomon.config import runtime_root_default            # noqa: E402  (X13 S5-4)
 from gnomon.harness import verb_policy as verb_policy_mod   # noqa: E402
 from gnomon import buildstamp                             # noqa: E402
@@ -137,13 +139,38 @@ def build_controller() -> Controller:
 controller: Controller = build_controller()
 
 
+#: Once-per-process guard (Team Room S1a fix round 3): True while one lifespan is running. A second entry while it is held
+#: (e.g. a second uvicorn server given the same app) logs one loud line and starts nothing. Cleared by the owner's shutdown.
+_lifespan_held = False
+#: counts lifespan entries that actually started the app (instrument for tests; never read by the app)
+_lifespan_starts = 0
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _lifespan_held, _lifespan_starts
+    if _lifespan_held:
+        print("[gm-web] lifespan entered twice: refused")
+        yield
+        return
+    _lifespan_held = True
+    _lifespan_starts += 1
+    try:
+        async with _lifespan_body(app):
+            yield
+    finally:
+        _lifespan_held = False
+
+
+@asynccontextmanager
+async def _lifespan_body(app: FastAPI):
     # Start the co-hosted hub before serving, so a launch wires the live hub URL
     # and live-sessions can read the hub's per-session context %.
     try:
         info = controller.start_hub()
         print(f"[gm-web] hub started: {info.get('mcp_url')}")
+        if info.get("mcp_port_note"):  # hub-mcp-endpoint-stable: a pin ignored or not bound
+            print(f"[gm-web] ⚠ hub MCP port: {info['mcp_port_note']}")
     except Exception as exc:  # a bind failure must not stop the web server
         print(f"[gm-web] hub failed to start: {exc}")
     # schedule ONE go-live smoke ~20 s out, on a background thread. Never
@@ -154,6 +181,7 @@ async def lifespan(app: FastAPI):
     _start_app_activity()    # the app-activity poller (never fatal; idle while its flag is OFF)
     _start_scheduler()       # stage 1a: the 30 s tick loop (never fatal; ticks only while its flag is ON)
     _start_transcript_archive()   # the transcript archive timer (never fatal; runs only while its flag is ON)
+    _start_config_watch()    # the config flags watcher (own thread; never fatal; samples only while its flag is ON)
     try:  # sweep def-preview temp dirs abandoned by a previous run (never fatal)
         def_preview_mod.sweep(_def_preview_base)
     except Exception:  # noqa: BLE001
@@ -183,6 +211,11 @@ async def lifespan(app: FastAPI):
         try:
             if _transcript_archive_job is not None:
                 _transcript_archive_job.stop()
+        except Exception:
+            pass
+        try:
+            if _config_watch_job is not None:
+                _config_watch_job.stop()
         except Exception:
             pass
         try:
@@ -292,6 +325,11 @@ async def _feature_usage_middleware(request: Request, call_next):
     return response
 
 
+# Team Room S1a (fix round 1): added LAST so it is the OUTERMOST layer: the accepted-Host check for every route while the network
+# listener is up, the duplicate-Origin refusal, and one record (client address + listener) per state-changing request.
+app.add_middleware(netseam.NetEdgeMiddleware)
+
+
 def _start_feature_index() -> None:
     global _feature_index_job
     try:
@@ -379,6 +417,18 @@ def golive_get() -> dict:
 
 # --- request models -----------------------------------------------------------
 
+def _net_guard(request: Request) -> None:
+    """Team Room S1a (A2, spec 5.7 'Checks on widened routes'): the guard for a state-changing route that had NO check before (a
+    dependency, so it runs before the body is validated). It calls ``netseam.state_change_refusal``: the Origin / Sec-Fetch-Site
+    checks apply ALWAYS (integration ruling 2, 2026-10-29: a hostile page in his own browser can post to 127.0.0.1:8770, so they do not
+    wait for a listener); a MISSING Origin is accepted (curl, local tools); a request with more than one Origin header is refused;
+    the accepted-Host check inside it applies only while the network listener is up (the app-level edge, ``netseam.NetEdgeMiddleware``,
+    applies the Host check to every route)."""
+    why = netseam.state_change_refusal(request)
+    if why:
+        raise HTTPException(status_code=403, detail=why)
+
+
 class LaunchRequest(BaseModel):
     instance_id: str
 
@@ -435,6 +485,9 @@ def health() -> dict:
         # behind build_stamp_chip, the header's staleness view.
         "build_id": SERVER_BUILD.get("build_id"),
         "build_scope": buildstamp.SERVER,
+        # Team Room S1a fix round 1 (P1-1): "main" when this process was started through main() (the bind logic ran), else None.
+        # The go-live row ``web.entry`` reads it beside the process's argv.
+        "entry": getattr(app.state, "entry", None),
         "build": _server_build_view(_current_build()) if _flag("build_stamp_chip") else None,
         # round 3: refused registrations are operator-visible (key absent when OFF).
         **_caller_binding_health(),
@@ -1089,7 +1142,7 @@ def _list_sessions_uncached() -> list[dict]:
     return [_row(v) for v in views]
 
 
-@app.post("/api/launch")
+@app.post("/api/launch", dependencies=[Depends(_net_guard)])
 def launch(req: LaunchRequest) -> dict:
     """Trigger a DAEMON-SIDE launch of a colleague (terminal-launch).
 
@@ -1556,7 +1609,35 @@ async def dsd_document_open(request: Request) -> dict:
     return {"ok": True, "name": res["name"], "scope": res["scope"], "index": res["index"]}
 
 
-@app.post("/api/dsd/submit/{dsd_id}")
+#: the adapter flag (spec); the same name as ``gnomon.dsd_adapter.FLAG`` (a test asserts it), kept here so
+#: this module never imports the adapter unless the flag is ON
+DSD_ENGINE_ADAPTER_FLAG = "dsd_engine_adapter"
+
+
+def _dsd_engine_submit(dsd_id: str, selections: dict, evidence_text: Optional[str]):
+    """The submit through the DSD engine adapter, or None when the engine package is not importable (the caller then runs
+    Gnomon's own path). Called only with the adapter flag ON and the in-tab proof already passed."""
+    try:
+        from gnomon import dsd_adapter
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        if not dsd_adapter.available():
+            dsd_adapter.warn_once_unavailable("the web submit")
+            return None
+    except Exception as exc:  # noqa: BLE001 - like the hub store builder: no engine fault is a 500; Gnomon's own submit runs
+        try:
+            print(f"[gm-dsd-adapter] {DSD_ENGINE_ADAPTER_FLAG}: the web submit keeps Gnomon's own code "
+                  f"({type(exc).__name__})", file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    return dsd_adapter.submit(
+        get_dsd_controller(), dsd_id, selections, submit_evidence=evidence_text, proof_passed=True,
+        answers_dir=os.path.dirname(controller.dsd_answers_corpus_path()))
+
+
+@app.post("/api/dsd/submit/{dsd_id}", dependencies=[Depends(_net_guard)])
 def dsd_submit(dsd_id: str, req: DsdSubmitRequest, request: Request) -> dict:
     """Save the human's answers for a pending DSD.
 
@@ -1581,12 +1662,20 @@ def dsd_submit(dsd_id: str, req: DsdSubmitRequest, request: Request) -> dict:
                   f"({dsd_submit_proof_mod.evidence_text(ev, stamp)})", flush=True)
             return {"ok": False, "message": why, "dsd_id": dsd_id, "root_node_id": None, "minted_node_ids": [],
                     "injected": False, "notice_queued": False, "gate_failures": [], "writer": None, "live": None,
-                    "activity_refused": True}
+                    "activity_refused": True, "saved": "no", "note": ""}
         evidence_text = dsd_submit_proof_mod.evidence_text(ev, stamp)
     else:
         evidence_text = dsd_submit_proof_mod.evidence_text_off(
             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    result = get_dsd_controller().submit(dsd_id, selections, submit_evidence=evidence_text)
+# Team Room S1a (A2) / C1: which machine and which listener the answer came from (traceability, not a gate)
+    evidence_text += netseam.origin_suffix(netseam.client_address(request), netseam.listener_of(request))
+    result = None
+    if _flag(DSD_ENGINE_ADAPTER_FLAG) and _flag(dsd_submit_proof_mod.FLAG):
+        # the engine records only behind the in-tab proof the check above just passed; with the proof flag OFF there is no
+        # proof to name, so Gnomon's own path runs (and records no recorded-via)
+        result = _dsd_engine_submit(dsd_id, selections, evidence_text)
+    if result is None:
+        result = get_dsd_controller().submit(dsd_id, selections, submit_evidence=evidence_text)
     # D15 amendment (2026-09-29): LOG the delivery outcome — a bare 200 is what
     # hid the silent drop. One line per save.
     print(f"[gm-web] dsd submit {dsd_id}: ok={result.ok} root={result.root_node_id or '-'} "
@@ -1606,6 +1695,11 @@ def dsd_submit(dsd_id: str, req: DsdSubmitRequest, request: Request) -> dict:
         "gate_failures": list(result.gate_failures),
         "writer": _writer_status_to_dict(result.writer),
         "live": _live_to_dict(result.live),
+        # additive (round 3): is the answer in the graph ("yes"/"no"/"unknown"; "" when the round-trip does not say),
+        # and a note on an ok save; the page heads a failure from `saved`
+        "saved": getattr(result, "saved", ""),
+        "note": getattr(result, "note", ""),
+        **({"finished": True} if getattr(result, "finished", False) else {}),   # only when true: the record was completed
     }
 
 
@@ -1669,7 +1763,7 @@ async def dsd_id_lookup_used(request: Request) -> Response:
     return Response(status_code=204)
 
 
-@app.post("/api/dsd/activity", status_code=204)
+@app.post("/api/dsd/activity", status_code=204, dependencies=[Depends(_net_guard)])
 def dsd_activity(req: DsdActivityRequest) -> Response:
     from gnomon.harness import operator_activity as oa
 
@@ -1853,6 +1947,68 @@ def _start_transcript_archive() -> None:
         print(f"[gm-web] transcript archive timer NOT started: {type(exc).__name__}: {exc}", flush=True)
 
 
+# --- the config flags watcher ------------------------------------------------------------------------------
+#: the running watcher (None before the lifespan starts it, or when not started)
+_config_watch_job = None
+#: Test seam: a ConfigWatch factory. None = the production watcher (and none at all under pytest, g31).
+_config_watch_factory = None
+
+
+def _config_watch_state_path() -> str:
+    from gnomon import config_watch as _cw
+
+    try:
+        root = controller.config.runtime_root
+    except Exception:  # noqa: BLE001
+        root = None
+    return _cw.state_path_default(root)
+
+
+def _start_config_watch() -> None:
+    """Sample the machine config at start and every 60 s on the watcher's OWN thread while ``config_flags_watch`` is ON. Never fatal."""
+    global _config_watch_job
+    try:
+        if _config_watch_factory is not None:
+            job = _config_watch_factory()
+        elif os.environ.get("PYTEST_CURRENT_TEST"):
+            return   # g31: no test run starts the live watcher
+        else:
+            from gnomon import config_watch as _cw
+
+            def _cfg_path() -> str:
+                store = _machine_config_store()
+                return store.path if store is not None else ""
+
+            job = _cw.ConfigWatch(config_path=_cfg_path, state_path=_config_watch_state_path(),
+                                  alerts_store=_alerts_store(), alerts_flag=_alerts_enabled,
+                                  log=lambda m: print(m, flush=True))
+        _config_watch_job = job
+        job.start()
+        print(f"[gm-web] config flags watcher started (every {job.interval:.0f}s, while config_flags_watch is on)", flush=True)
+    except Exception as exc:  # noqa: BLE001 - the server must come up regardless
+        print(f"[gm-web] config flags watcher NOT started: {type(exc).__name__}: {exc}", flush=True)
+
+
+def _config_watch_after_save(fields: Dict[str, str], watch_before: Optional[bool]) -> None:
+    """The Config tab saved the machine config: the watcher re-baselines silently (the operator's own change raises no alert), and a
+    CHANGED ``config_flags_watch`` row starts or stops it at once. A row posted at the value it already had (a page posts the whole
+    state) changes nothing. Never raises, never blocks."""
+    try:
+        job = _config_watch_job
+        if job is None:
+            return
+        from gnomon import config_watch as _cw
+
+        raw = fields.get("flags." + _cw.FLAG_NAME)
+        if raw is not None and watch_before is not None:
+            posted = str(raw).strip().lower() in ("true", "1", "yes", "on")
+            if posted != watch_before:
+                job.set_enabled(posted)
+        job.note_config_saved()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _flag(name: str, default: Optional[bool] = None) -> bool:
     """a machine-level feature flag (no profile — these are page-wide
     display features). Never raises: a broken config falls back to the default.
@@ -1945,7 +2101,7 @@ def def_view_raw(instance_id: str) -> dict:
     return {"instance_id": instance_id, "source": path, "chars": len(text), "text": text}
 
 
-@app.post("/api/def-view/{instance_id}/preview")
+@app.post("/api/def-view/{instance_id}/preview", dependencies=[Depends(_net_guard)])
 def def_view_preview(instance_id: str) -> dict:
     """One-off launch-path render of the def into a fresh temp dir; returns the rendered text, the
     per-macro status summary and a preview id. Writes NOTHING outside that temp dir."""
@@ -1953,7 +2109,7 @@ def def_view_preview(instance_id: str) -> dict:
     return def_preview_mod.run_preview(prof, controller._launch_manager(), base=_def_preview_base)
 
 
-@app.delete("/api/def-view/preview/{preview_id}")
+@app.delete("/api/def-view/preview/{preview_id}", dependencies=[Depends(_net_guard)])
 def def_view_close(preview_id: str) -> dict:
     """Delete that preview's temp dir. 404 for a malformed / unknown id (idempotent for the UI)."""
     if not def_preview_mod.close(preview_id, _def_preview_base):
@@ -2156,8 +2312,9 @@ async def deliverables_api(request: Request):
         except Exception as exc:  # noqa: BLE001 - loud, never a blank ledger
             raise HTTPException(status_code=500, detail=f"deliverable ledger failed: {type(exc).__name__}: {exc}")
     if request.method == "POST":
+        _net_guard(request)   # Team Room S1a (A2): Origin / Sec-Fetch-Site always; the Host check while the network listener is up
         # P3-4: only application/json. A cross-origin form / text/plain "simple request" (no CORS
-        # preflight) is refused. Systemic Origin/CORS checking is out of scope (web-platform item).
+        # preflight) is refused. (Systemic cross-site checking: netseam / _net_guard, S1a.)
         ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
         if ctype != "application/json":
             raise HTTPException(status_code=415, detail="mark-seen requires Content-Type: application/json")
@@ -2273,14 +2430,17 @@ def _index_with_ledger() -> HTMLResponse:
     return _index_with_scripts([LEDGER_UI_SCRIPT_TAG])
 
 
-def _index_with_scripts(tags) -> HTMLResponse:
-    """index.html with each flag-gated feature's script tag injected before </body> (ledger, Apps tab)."""
+def _index_with_scripts(tags, listener: str = "loopback") -> HTMLResponse:
+    """index.html with each flag-gated feature's script tag injected before </body> (ledger, Apps tab), and, only while a
+    network listener is up, the shared network header note right after <body> (Team Room S1a A1; "" otherwise)."""
     with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as fh:
         html = fh.read()
     for tag in tags:
         i = html.rfind("</body>")
         html = (html[:i] + "  " + tag + "\n" + html[i:]) if i >= 0 else html + tag
-    return HTMLResponse(html)
+    from gnomon import netaccess
+
+    return HTMLResponse(netaccess.inject_header_note(html, listener))
 
 
 # --- (spec 13): the Apps tab ---------------------------------------------------------------------
@@ -2329,12 +2489,9 @@ APPS_CSRF_HEADER = "x-gnomon-csrf"
 
 
 def _apps_host_ok(request: Request) -> bool:
-    server = request.scope.get("server")
-    if not server or len(server) < 2:
-        return False
-    port = server[1]
-    host = request.headers.get("host", "")
-    return host in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    # Team Room S1a (A2, spec 5.6 / 5.7): the loopback names, plus the host set lane A1 registers while network access is on.
+    # With no network set this is exactly the old three-name check.
+    return netseam.host_ok(request)
 
 
 def _apps_guard(request: Request, *, write: bool) -> None:
@@ -2810,13 +2967,13 @@ def _stop_scheduler() -> None:
 
 
 @app.get("/api/config")
-def config_get() -> dict:
+def config_get(request: Request) -> dict:
     """The full machine-config surface for the tab: the described fields with
     their current values, the custom terminal templates, and (read-only) the MCP
     endpoints. Parity with the CTk ``ConfigTab`` render, which shows the scalar
     fields + the custom-templates section."""
     cc = get_config_controller()
-    return {
+    out = {
         "store_path": cc.store_path,
         "config_exists": cc.config_exists(),
         "fields": [
@@ -2842,6 +2999,12 @@ def config_get() -> dict:
         # but is NOT tab-editable in the CTk build either — surfaced read-only.
         "mcp_endpoints": cc.mcp_endpoints(),
     }
+    # Team Room S1a (ruling 5, spec 5.7 "Stated limit"): over the LAN listener ONLY, the tab says a security-OFF save asks for the
+    # Mac password on the host Mac. The key is absent on loopback, so that response is exactly as before.
+    note = netaccess_mod.config_network_note(netseam.listener_of(request))
+    if note:
+        out["network_note"] = note
+    return out
 
 
 def _security_flags_off() -> List[str]:
@@ -2983,6 +3146,23 @@ def _security_flag_off_requests(cc, fields: dict) -> List[str]:
     return out
 
 
+def _enable_flag_requests(cc, fields: dict) -> List[str]:
+    """flags of ``flags.ENABLE_NEEDS_PRESENCE_FLAGS`` this save would turn ON (currently OFF, posted ON), as ``on:<name>``,
+    the spelling ``ConfigStore.save`` binds the grant to. Turning one OFF is not listed: it needs no presence."""
+    out = []
+    for name in flags.ENABLE_NEEDS_PRESENCE_FLAGS:
+        key = "flags." + name
+        if key not in fields:
+            continue
+        try:
+            new_on = cc._parse_bool(key, fields[key])
+        except Exception:  # noqa: BLE001 - the controller's own validation will refuse it below
+            continue
+        if new_on and not _flag(name):
+            out.append("on:" + name)
+    return out
+
+
 def _security_flag_digest(names: List[str]) -> str:
     import hashlib
 
@@ -2996,8 +3176,25 @@ def _security_flag_digest(names: List[str]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-@app.post("/api/config")
-def config_save(req: ConfigSaveRequest):
+#: Team Room S1a (A2) / C1: the configuration-change record. Today a save leaves one log line and nothing durable, so the
+#: record is that line (now carrying the client address and the serving listener) plus the last few kept in memory for the tests
+#: and the go-live check. Key NAMES only, never values (a value may be a path or a secret-shaped string).
+_CONFIG_CHANGE_RECORDS: List[dict] = []
+_CONFIG_CHANGE_KEEP = 50
+
+
+def _record_config_change(request: Request, fields: Dict[str, str], path: str) -> dict:
+    rec = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "keys": sorted(str(k) for k in fields),
+           "client_address": netseam.client_address(request), "listener": netseam.listener_of(request), "saved_to": path}
+    _CONFIG_CHANGE_RECORDS.append(rec)
+    del _CONFIG_CHANGE_RECORDS[:-_CONFIG_CHANGE_KEEP]
+    print(f"[gm-web] config: saved {len(rec['keys'])} key(s) from client_address={rec['client_address']} "
+          f"listener={rec['listener']}", flush=True)
+    return rec
+
+
+@app.post("/api/config", dependencies=[Depends(_net_guard)])
+def config_save(req: ConfigSaveRequest, request: Request):
     """Persist a whole-config edit through the reused ``ConfigController``.
 
     ⛔ Server-side authority: unknown keys, malformed int/csv values, an empty MCP
@@ -3007,24 +3204,34 @@ def config_save(req: ConfigSaveRequest):
     cc = get_config_controller()
     # confirm-proof F1(b): turning a SECURITY flag OFF needs a passed presence check, bound to this exact change
     # (the digest of what is turned off + the flags on disk is taken before the prompt and re-checked after it).
-    going_off = _security_flag_off_requests(cc, req.fields)
+    # a flag that ships OFF and goes ON only on the operator's word joins the SAME flow, its name spelled "on:<name>"; the
+    # list is turned-off names first, then these, the order ConfigStore.save binds the grant to.
+    going_off = _security_flag_off_requests(cc, req.fields) + _enable_flag_requests(cc, req.fields)
     grant = None
     if going_off:
         from gnomon import human_confirm as hc
 
         digest = _security_flag_digest(going_off)
-        res, grant = hc.prove_presence_grant("turn OFF the security setting " + ", ".join(going_off),
+        res, grant = hc.prove_presence_grant(("turn ON the security setting " if all(n.startswith("on:") for n in going_off)
+                                              else "turn OFF the security setting " if not any(n.startswith("on:") for n in going_off)
+                                              else "change the security setting ") + ", ".join(going_off),
                                              hc.change_digest(going_off))
         ev = res.evidence()
         if not ev["ok"] or _security_flag_digest(going_off) != digest:
             why = ("the configuration changed while you were confirming" if ev["ok"]
                    else "your Mac password / Touch ID was needed and the check did not pass (" + ev["result"] + ")")
-            print(f"[gm-web] config: turning OFF {going_off} REFUSED: {why}", flush=True)
+            print(f"[gm-web] config: changing {going_off} REFUSED: {why}", flush=True)
             msg = f"NOT saved: {why}. Nothing was changed."
             return JSONResponse(status_code=409, content={"ok": False, "presence_refused": True, "error": msg,
                                                           "detail": msg, "presence": ev})
-        print(f"[gm-web] config: security flag(s) {going_off} turned OFF with presence {ev['result']} at "
+        print(f"[gm-web] config: security flag(s) {going_off} changed with presence {ev['result']} at "
               f"{ev['ts']}", flush=True)
+    try:
+        from gnomon import config_watch as _cw_mod
+
+        watch_before = _flag(_cw_mod.FLAG_NAME) if _config_watch_job is not None else None
+    except Exception:  # noqa: BLE001
+        watch_before = None
     try:
         for key, raw in req.fields.items():
             cc.set(key, raw)  # validated per field kind; unknown key raises
@@ -3038,6 +3245,8 @@ def config_save(req: ConfigSaveRequest):
         path = cc.save(presence_grant=grant)  # D9 guard re-checked here, server-side
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    _config_watch_after_save(req.fields, watch_before)   # silent re-baseline; a changed row starts/stops the watcher
+    _record_config_change(request, req.fields, path)
     return {"ok": True, "saved_to": path, "config_exists": True}
 
 
@@ -3438,6 +3647,145 @@ async def work_ui_asset(name: str, request: Request):
     return FileResponse(os.path.join(WORK_UI_DIR, name), media_type=WORK_UI_ASSETS[name])
 
 
+# --- the Team Room, slice S1a lane A3: the lights address -------------------------------------------------------
+#
+# Behind ``team_room`` (registry default OFF). OFF: the route answers the SAME 404 an unknown path gets, for EVERY method (it is registered
+# for every method so a flag-OFF 405 never reveals it), and it is not in the schema. ON: GET only (any other method is 405), after the room
+# route guard (:func:`_team_room_guard`). The body is ids and states ONLY (gnomon.team_room.lights); a confidential workspace's agents and
+# workspace are opaque indexes. Read-only: it creates no file, lock or directory.
+
+#: Test seam: a dict {now} (None = the server's clock)
+_team_room_override = None
+_team_room_indexes = None
+_TEAM_ROOM_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+_lights_cache = SingleFlightTTL(POLL_CACHE_TTL_S)
+_POLL_CACHES = _POLL_CACHES + (_lights_cache,)
+
+
+def _team_room_enabled() -> bool:
+    try:
+        from gnomon.team_room.lights import FLAG_NAME as _ROOM_FLAG
+    except Exception as exc:  # noqa: BLE001 - a broken package turns the room OFF, never the page
+        print(f"[gm-web] Team Room unavailable: {type(exc).__name__}: {exc}", flush=True)
+        return False
+    return _flag(_ROOM_FLAG)
+
+
+def _room_host_ok(request: Request) -> bool:
+    """THE SEAM for the accepted Host set (spec 5.6 "Host set"): lane A1's one set, through ``netseam.host_ok`` (the same call the
+    Apps routes' check makes). No second list lives here."""
+    return netseam.host_ok(request)
+
+
+def _team_room_guard(request: Request) -> None:
+    """The 5.6 guard for the room's READ route (the lights GET): ``netseam.read_refusal`` -- an accepted Host, a PRESENT Origin equal to
+    the request's own, a Sec-Fetch-Site of ``same-origin`` or ``none`` when present. A MISSING Origin is ACCEPTED here: the LED array polls
+    this GET and sends none (ruling 6). The room's state-changing routes use :func:`_team_room_write_guard` instead."""
+    why = netseam.read_refusal(request)
+    if why:
+        raise HTTPException(status_code=403, detail=why)
+
+
+def _team_room_write_guard(request: Request, *, multipart: bool = False) -> None:
+    """The 5.6 guard for the room's STATE-CHANGING routes (S1b onward mount them behind it): ``netseam.room_refusal`` -- accepted Host, a
+    REQUIRED same-origin Origin (a missing Origin is refused), Sec-Fetch-Site same-origin/none, an exact Content-Type (415 otherwise)."""
+    why = netseam.room_refusal(request, multipart=multipart)
+    if why:
+        raise HTTPException(status_code=netseam.room_status(why), detail=why)
+
+
+def _team_room_inputs() -> list:
+    """One :class:`gnomon.team_room.lights.AgentInputs` per LIVE agent, from the dashboard's own readers. Blocking: call via the threadpool.
+    Only presence is taken from each source (a pending DSD exists, a prompt waits, an item waits on the pilot, a warning alert is
+    undismissed, the hub link is down, a hold is stuck); no text is read into a variable that outlives the call."""
+    from gnomon.team_room import lights as L
+
+    try:
+        views = [v for v in controller.live_sessions() if v.live]
+    except Exception as exc:  # a scan hiccup must not 500 the strip
+        raise HTTPException(status_code=503, detail=f"liveness scan error: {exc}")
+    waiting_on = _flag("waiting_on_operator_alert")
+    modal_on = _flag("modal_hold")
+    alerts_on = _alerts_enabled()
+    work_on = _flag("open_work_list")
+    # pending DSDs by agent (the shared, single-flight list); None = unreadable
+    try:
+        pending = {r.get("instance_id") for r in _dsd_list_cache.get("dsd-list", _dsd_list_uncached)
+                   if r.get("kind") == "pending" and "mark" not in r}
+    except Exception:  # noqa: BLE001
+        pending = None
+    # undismissed warning/error alerts by agent (sources "agent:<id>" and "harness:<id>"); None = unreadable or the alerts flag is OFF
+    warned = None
+    if alerts_on:
+        try:
+            # a lock-free snapshot like AlertStore.active_exempt (a read here creates no directory or lock file); same "active" test as AlertStore.active
+            st, warned = _alerts_store(), set()
+            gone = st._dismissed_ids()
+            for a in st._records():
+                src, sev, ts = a.get("source"), a.get("severity"), a.get("ts")
+                if (sev in ("warning", "error") and isinstance(src, str) and src.split(":", 1)[0] in ("agent", "harness") and ":" in src
+                        and isinstance(a.get("id"), str) and a["id"] not in gone and isinstance(ts, (int, float))
+                        and time.time() - ts <= alerts_mod.ACTIVE_MAX_AGE_S):
+                    warned.add(src.split(":", 1)[1])
+        except Exception:  # noqa: BLE001
+            warned = None
+    # hub registry: registered and alive = linked; None = unreadable
+    try:
+        linked = {r["instance_id"] for r in controller._hub.registry.snapshot() if r.get("alive")}
+    except Exception:  # noqa: BLE001
+        linked = None
+    work_ctx = None
+    if work_on:
+        try:
+            work_ctx = _work_context()
+        except Exception:  # noqa: BLE001
+            work_ctx = None
+    now = (_team_room_override or {}).get("now") or time.time()
+    out = []
+    for v in views:
+        iid = v.instance_id
+        conf, slug = L.read_home_workspace(v.session_dir)
+        a = L.AgentInputs(instance_id=iid, member=L.read_member(v.session_dir), confidential=conf, workspace=slug)
+        a.dsd = [None if pending is None else iid in pending]
+        if waiting_on:      # a detector that is OFF contributes no source; with none ON the light is "unknown" (g145)
+            a.waiting = [_session_waiting(v.session_dir, None) is not None]
+        a.gated = [None]
+        if work_on and work_ctx is not None:
+            try:
+                from gnomon.worklist import api as _wapi
+
+                row = _wapi.agent_detail(work_ctx["data_root"], iid, now, work_ctx.get("deploy_root"), work_ctx["label"])
+                if row.get("state") in ("ok", _wapi.NO_ITEMS):
+                    a.gated = [int(row.get("waiting_on_operator") or 0) > 0]
+            except Exception:  # noqa: BLE001
+                a.gated = [None]
+        a.attention = [None if warned is None else iid in warned,
+                       None if linked is None else iid not in linked,
+                       (_session_modal_hold(v.session_dir) is not None) if modal_on else None]
+        out.append(a)
+    return out
+
+
+def _team_room_lights_body() -> dict:
+    global _team_room_indexes
+    from gnomon.team_room import lights as L
+
+    if _team_room_indexes is None:
+        _team_room_indexes = L.OpaqueIndexes()
+    return L.build_response(_team_room_inputs(), _team_room_indexes, (_team_room_override or {}).get("now"))
+
+
+@app.api_route("/api/team-room/lights", methods=_TEAM_ROOM_METHODS, include_in_schema=False)
+async def team_room_lights(request: Request):
+    """GET = the four lights per live agent: ids and on/off/unknown only (spec section 9)."""
+    if not _team_room_enabled():
+        raise _not_found()
+    if request.method != "GET":
+        raise HTTPException(status_code=405, detail="Method Not Allowed")
+    _team_room_guard(request)
+    return await run_in_threadpool(lambda: _lights_cache.get("lights", _team_room_lights_body))
+
+
 # --- the "a deny guard could not start" banner (gnomon.guard_banner) ---------------------------------------------------
 #
 # Behind ``guard_start_failure_banner`` (registry default OFF). OFF: both routes below answer the SAME 404 an unknown path gets, for EVERY
@@ -3525,6 +3873,18 @@ def _alerts_enabled() -> bool:
     return _flag(alerts_mod.FLAG_NAME)
 
 
+def _alerts_limited() -> bool:
+    """(the operator's D2): the ``alerts`` flag is OFF but a still-active alert of an exempt source (``config-watch``)
+    exists, so the alert column shows exactly those. With no such alert, or with the flag ON, False: an OFF machine is unchanged.
+    READ-ONLY (``AlertStore.active_exempt`` creates no directory or lock file); never raises."""
+    try:
+        if _alerts_enabled():
+            return False
+        return bool(_alerts_store().active_exempt())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _alerts_store():
     if _alerts_store_override is not None:
         return _alerts_store_override
@@ -3575,7 +3935,8 @@ def _alerts_guard(request: Request, *, write: bool) -> None:
 @app.api_route("/api/alerts", methods=_ALERTS_METHODS, include_in_schema=False)
 async def alerts_list(request: Request):
     """GET = the active alerts, newest first, plus the CSRF token the dismiss POSTs need."""
-    if not _alerts_enabled():
+    full = _alerts_enabled()
+    if not full and not _alerts_limited():
         raise _not_found()
     if request.method != "GET":
         raise HTTPException(status_code=405, detail="Method Not Allowed")
@@ -3584,7 +3945,7 @@ async def alerts_list(request: Request):
         st = _alerts_store()
         items, err = [], None
         try:
-            items = st.active()
+            items = st.active() if full else st.active_exempt()     # flag OFF: only the exempt source (D2)
         except alerts_mod.AlertStoreError as exc:   # a FIFO / directory at a store path, an unusable dir: say so
             err = str(exc)
         except Exception as exc:  # noqa: BLE001 - any other store fault is still a clear body, never a bare 500
@@ -3604,7 +3965,8 @@ async def alerts_list(request: Request):
 
 @app.api_route("/api/alerts/dismiss-all", methods=_ALERTS_METHODS, include_in_schema=False)
 async def alerts_dismiss_all(request: Request):
-    if not _alerts_enabled():
+    full = _alerts_enabled()
+    if not full and not _alerts_limited():
         raise _not_found()
     if request.method != "POST":
         raise HTTPException(status_code=405, detail="Method Not Allowed")
@@ -3619,7 +3981,7 @@ async def alerts_dismiss_all(request: Request):
         raise HTTPException(status_code=400, detail='dismiss-all needs {"ids": [<displayed alert ids>]} '
                                                     f"(a list of at most {alerts_mod.ACTIVE_LIMIT} strings)")
     try:
-        n = await run_in_threadpool(lambda: _alerts_store().dismiss_all(ids))
+        n = await run_in_threadpool(lambda: _alerts_store().dismiss_all(ids) if full else _alerts_store().dismiss_exempt(ids))
     except alerts_mod.AlertStoreError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
     return {"ok": True, "dismissed": n}
@@ -3627,12 +3989,14 @@ async def alerts_dismiss_all(request: Request):
 
 @app.api_route("/api/alerts/{alert_id}/dismiss", methods=_ALERTS_METHODS, include_in_schema=False)
 async def alerts_dismiss(alert_id: str, request: Request):
-    if not _alerts_enabled():
+    full = _alerts_enabled()
+    if not full and not _alerts_limited():
         raise _not_found()
     if request.method != "POST":
         raise HTTPException(status_code=405, detail="Method Not Allowed")
     _alerts_guard(request, write=True)
-    found = await run_in_threadpool(lambda: _alerts_store().dismiss(alert_id))
+    found = await run_in_threadpool(lambda: _alerts_store().dismiss(alert_id) if full
+                                    else bool(_alerts_store().dismiss_exempt([alert_id])))
     if not found:
         raise HTTPException(status_code=404, detail="no such alert")
     return {"ok": True, "dismissed": 1}
@@ -3640,7 +4004,7 @@ async def alerts_dismiss(alert_id: str, request: Request):
 
 @app.api_route("/alerts-ui/{name}", methods=_ALERTS_METHODS, include_in_schema=False)
 async def alerts_ui_asset(name: str, request: Request):
-    if not _alerts_enabled() or name not in ALERTS_UI_ASSETS:
+    if not (_alerts_enabled() or _alerts_limited()) or name not in ALERTS_UI_ASSETS:
         raise _not_found()
     if request.method not in ("GET", "HEAD"):
         raise HTTPException(status_code=405, detail="Method Not Allowed")
@@ -3650,14 +4014,19 @@ async def alerts_ui_asset(name: str, request: Request):
 # --- SPA shell ----------------------------------------------------------------
 
 @app.get("/")
-def index() -> Response:
+def index(request: Request) -> Response:
     # every flag OFF -> the exact same FileResponse as before (byte-identical).
+    # Team Room S1a A1: while a network listener is up (never otherwise), the shared header note is injected.
+    from gnomon import netaccess
+
+    note_listener = netseam.listener_of(request)   # the same derivation C1 records (one reading of "which listener")
+    note_on = bool(netaccess.header_note_html(note_listener))
     tags = []
     if _deliverables_enabled():
         tags.append(LEDGER_UI_SCRIPT_TAG)
     if _apps_enabled():
         tags.append(APPS_UI_SCRIPT_TAG)
-    if _alerts_enabled():   #
+    if _alerts_enabled() or _alerts_limited():   # (limited: D2, a config-watch alert is active)
         tags.extend(ALERTS_UI_TAGS)
     if _sched_enabled():
         tags.append(SCHED_UI_SCRIPT_TAG)
@@ -3667,8 +4036,8 @@ def index() -> Response:
         tags.append(GUARD_BANNER_UI_SCRIPT_TAG)
     if _mail_enabled():
         tags.append(MAIL_UI_SCRIPT_TAG)
-    if tags:
-        return _index_with_scripts(tags)
+    if tags or note_on:
+        return _index_with_scripts(tags, note_listener)
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
 
@@ -3702,11 +4071,25 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def main() -> None:  # pragma: no cover - real server entry point
+    """THE entry of the deployed web job (P1-1, Diamond of b9061ff). The launchd plist runs ``python -m gnomon.web_entry``, which calls
+    this; the bind logic (wildcard and tunnel refusals, the network listener, ``proxy_headers=False``) lives here and nowhere else.
+    Without a network setting it is exactly what ``python -m uvicorn backend.server:app --host 127.0.0.1 --port 8770`` was: the same
+    app, so the same lifespan (the co-hosted hub, the go-live smoke), on 127.0.0.1:8770, with X-Forwarded-For never trusted."""
     import uvicorn
 
     host = os.environ.get("GNOMON_WEB_HOST", "127.0.0.1")
     port = int(os.environ.get("GNOMON_WEB_PORT", "8770"))
-    uvicorn.run(app, host=host, port=port)
+    from gnomon import netaccess
+
+    netaccess.refuse_wildcard_web_host(host)           # ruling 4: a wildcard bind is never started
+    netaccess.refuse_tunnel_settings(host, os.environ)  # P2-5: nor an address in 100.64.0.0/10 or on a tunnel interface
+    app.state.entry = "main"                           # the second signal for the go-live row ``web.entry`` (/api/health "entry")
+    if netaccess.network_setting_present(os.environ):   # Team Room S1a A1: only when the deployment names an interface/address
+        import asyncio
+
+        asyncio.run(netaccess.serve_with_lan(app, host, port))
+        return
+    uvicorn.run(app, host=host, port=port, proxy_headers=False)   # ruling 3: X-Forwarded-For never sets the client address (same as netaccess.web_config)
 
 
 if __name__ == "__main__":  # pragma: no cover

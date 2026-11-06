@@ -51,6 +51,17 @@ D46 fix pass 3 (2026-09-29, fixpass audit B1/B2/timeout):
   FAIL OPEN) is pre-empted by an in-process deadline :data:`DEADLINE_S`; since X58 an overrun REFUSES the
   command (it never loosens); commands over :data:`MAX_ANALYSE_CHARS` go straight to the linear :func:`strict` net.
 
+ (flag ``refuse_built_rm_target``, registry default OFF at build): a recursive ``rm`` (``-r``, ``-R``, ``--recursive``) whose target
+is built from a variable or a command substitution, or whose targets are fed in by ``xargs``/``parallel`` or found by ``find -exec``, is
+REFUSED with its own message (tag ``x100-rm-built:``) once every rule above has passed. It reads only the command text. The flag is read by the
+guard itself, once per decision, from the machine config the Config tab writes (see ``_x100_read_flag``); with the flag OFF the rule never
+takes part in the decision and is evaluated only AFTER the verdict, for the events. The flag read is a listed exception to X58: a config that is
+present but unusable reads OFF (a missed refusal is then recorded as ``unusable-config-would-refuse-<class>``), a provably absent one gives the registry default. NOT covered by X100
+V0 (known limits, allowed): wildcards, bare ``$HOME``/``$PWD``, ``${VAR:?}`` forms, a variable assigned a literal earlier in the same command,
+``rm -rf .``, options from a variable, ``find -delete``, ``git clean``, ``rsync --delete``, interpreter deletes, anything inside a script file.
+Walkers in this module (a change to a recursion form of ``analyze()`` is made in every one): ``analyze``, ``_routes_analyze``,
+``_config_analyze``, ``_legacy_config_analyze``, ``_x100_walk``.
+
 Detection is a best-effort shell lexer (adapted from kill-guard: quotes, ``$()``,
 backticks, ``<()``, heredocs, wrappers, ``sh -c``/``eval`` recursion). It is NOT
 exhaustive (a script file, python ``shutil.rmtree``, an alias defined elsewhere,
@@ -63,7 +74,7 @@ from __future__ import annotations
 # X58 swap precondition (4): the SIGALRM disposition is the FIRST thing this module does when it is the hook entry, before its
 # other imports run, so a stray SIGALRM can never find the default disposition (terminate = exit 142 = an allow on a session still
 # on the old launcher line) for the time it takes to import the rest. Only as ``__main__``: an importing process (a test, the
-# server) keeps its own disposition. Pinned by tests/test_x58_fail_closed_deny_guard.py (an AST pin on statement order and a run
+# server) keeps its own disposition. Pinned by (test not in this release) (an AST pin on statement order and a run
 # of these statements alone). What happens BEFORE this line (the interpreter and the package ``__init__`` imports) is the
 # launcher line's, not this file's.
 import signal as _early_signal
@@ -1073,6 +1084,428 @@ def strict(text: str) -> None:
 coarse = strict
 
 
+# ------------------------------------------------------------------ a recursive `rm` whose target is built
+# A recursive rm (rm -r / -R / --recursive) where a target word is built from a variable or a command substitution, or whose targets are
+# fed in by xargs / parallel or found by `find -exec`, is REFUSED when the flag `refuse_built_rm_target` reads ON. Spec:.
+#
+# WALKERS in this module (checklist proposal g16-8; a change to a recursion form of analyze() is made in every one, with a parity test each):
+# analyze, _routes_analyze, _config_analyze, _legacy_config_analyze and _x100_walk (test: T15 in (test not in this release)).
+#
+# THE FLAG READ IS A LISTED EXCEPTION to X58's "no fault reaches an allow" (checklist proposal g16-6): by g48b(b) a machine config that is
+# present but unusable (unreadable, malformed, not a regular file, over the cap, a dangling symlink, a parent that cannot be stat'ed, a
+# non-boolean value) reads OFF, which leaves X100 off for that call while every other rule still decides. It can turn X100 off, never
+# another rule. A config that is PROVABLY absent (lstat ENOENT and the parent directory stats) gives the registry default. The read is
+# recorded: a command X100 would have refused while the status is "unusable" produces the feature event `unusable-config-would-refuse-<class>` (not
+# `would-refuse-<class>`), so that OFF is distinguishable from an OFF that was set or defaulted. Because the emitter itself fails OFF in those
+# states, the guard ALSO appends the same fact to ``<data root>/x100/unusable-config-off.jsonl`` (:func:`x100_unusable_log_path`; class and reason, no text).
+#
+# KNOWN LIMITS (not closed): options or targets from a script file; a variable hidden inside a script the command runs; any delete done by
+# an interpreter (shutil.rmtree), `find -delete`, `git clean`, `rsync --delete`, `rm -rf .` and `..` (literal paths); an `xargs`/`find -exec`
+# that feeds a `sh -c` (its inner rm is judged by what it spells); `rm $OPTS ./build` (options from a variable); wildcards, bare $HOME and
+# $PWD, ${VAR:?} forms and a variable assigned a literal earlier in the same command (allowed, and counted by `allowed-pending-*` events).
+# Fix round 1 adds, pinned as allowed by tests (test_fix1_known_limit_*): an EMPTY literal assigned in the same command (`D=; rm -rf "$D/"`), a
+# variable rebound by export/declare/local/source/`.`/eval after a literal assignment, `trap '...' EXIT`, `find -exec sh -c '...'`,
+# `xargs -I{} sh -c '...'`, a heredoc inside a substitution handed to a shell, `eval "$(...)"`, `source <(...)`, and a command name built from
+# a variable (`$RM -rf x`). The unusable-config record cannot be written when the DATA ROOT itself is unusable (a file in its place, no permissions).
+X100_FLAG = "refuse_built_rm_target"
+X100_TAG = "x100-rm-built:"
+#: the after-the-verdict evaluation (flag OFF) is abandoned after this long; start-up + DEADLINE_S + 2 x EMIT_BOUND_S + this stays under the
+#: launcher's DENY_GUARD_WATCHDOG_SECONDS (8): 4.0 + 0.05 + 0.5 + 0.05 = 4.6 s plus start-up ((test not in this release), T17)
+X100_SHADOW_BOUND_S = 0.5
+X100_CONFIG_MAX_BYTES = 1 << 20
+X100_REFUSE_CLASSES = ("variable", "substitution", "xargs", "find-exec")
+X100_PENDING_CLASSES = ("wildcard", "home-pwd", "var-guarded", "same-command-assign")
+_X100_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_X100_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=")
+_X100_FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_X100_FIND_END = frozenset({";", "+"})
+#: commands that bind a shell variable to something other than a literal: a name they mention is no longer "assigned a literal"
+_X100_REBINDERS = frozenset({"for", "select", "read", "mapfile", "readarray", "getopts", "unset"})
+_X100_SHOWN_MAX = 60
+
+
+def _x100_default() -> bool:
+    from .. import flags as _flags
+    return bool(_flags.KNOWN_FLAGS[X100_FLAG].default)
+
+
+def _x100_read_flag() -> Tuple[bool, str, str]:
+    """``(on, status, reason)``: the flag as the GUARD reads it, once per decision (g48b(b) and (c)). ``status``: ``"set"`` (the config says),
+    ``"default"`` (the config is provably absent, or readable without the key: the registry default) or ``"unusable"`` (OFF, and
+    ``reason`` says why). Never blocks (non-blocking open, regular file only, size capped), reads no profile or launch.json, and never
+    raises: any exception means OFF/unusable. The path is the one the Config tab writes (``_resolved_config_path()``), made absolute
+    the way ConfigStore does; it is NOT resolved, so a dangling symlink is seen as one."""
+    import stat as _stat
+    try:
+        path = os.path.abspath(os.path.expanduser(_resolved_config_path()))
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            os.stat(os.path.dirname(path))             # the parent must stat: only then is the config PROVABLY absent
+            return _x100_default(), "default", "absent"
+        if _stat.S_ISLNK(st.st_mode):
+            os.stat(path)                              # a dangling symlink raises: never "absent"
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))     # no O_NOFOLLOW: a valid symlink still reads
+        try:
+            fst = os.fstat(fd)
+            if not _stat.S_ISREG(fst.st_mode):
+                return False, "unusable", "not-regular"
+            if fst.st_size > X100_CONFIG_MAX_BYTES:
+                return False, "unusable", "oversize"
+            raw = _read_all(fd)
+        finally:
+            os.close(fd)
+        if len(raw) > X100_CONFIG_MAX_BYTES:
+            return False, "unusable", "oversize"
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return False, "unusable", "not-an-object"
+        if "flags" not in data:
+            return _x100_default(), "default", "no-flags-key"
+        fl = data["flags"]
+        if not isinstance(fl, dict):
+            return False, "unusable", "flags-not-an-object"
+        if X100_FLAG not in fl:
+            return _x100_default(), "default", "no-key"
+        val = fl[X100_FLAG]
+        if not isinstance(val, bool):
+            return False, "unusable", "not-boolean"
+        return val, "set", ""
+    except Exception:  # noqa: BLE001  g48b(b): a config that is present but unusable (or any fault in this read) means OFF
+        return False, "unusable", "fault"
+
+
+class _X100Ctx:
+    """What the ONE flag read and the command were, captured inside the decision BEFORE the verdict and handed on by value (the
+    after-the-verdict evaluation never reads the flag again). ``refused`` / ``pending`` are filled by the ON path."""
+    __slots__ = ("command", "on", "status", "reason", "refused", "pending")
+
+    def __init__(self) -> None:
+        self.command: Optional[str] = None
+        self.on, self.status, self.reason = False, "unset", ""
+        self.refused: Optional[str] = None
+        self.pending: Optional[str] = None
+
+    def capture(self, command: str) -> None:
+        self.command = command
+        self.on, self.status, self.reason = _x100_read_flag()
+
+
+class _X100Hits:
+    """What a scan found: ``refuse`` {class: the first offending word as written} and ``pending`` {class}."""
+    __slots__ = ("refuse", "pending")
+
+    def __init__(self) -> None:
+        self.refuse: dict = {}
+        self.pending: set = set()
+
+    def first_refuse(self) -> Optional[Tuple[str, str]]:
+        for c in X100_REFUSE_CLASSES:
+            if c in self.refuse:
+                return c, self.refuse[c]
+        return None
+
+    def first_pending(self) -> Optional[str]:
+        for c in X100_PENDING_CLASSES:
+            if c in self.pending:
+                return c
+        return None
+
+
+def _x100_word(raw: str, assigned: dict) -> Tuple[set, set]:
+    """Classify ONE rm target from its RAW spelling (quotes kept): ``(refuse classes, pending classes)``. A ``$`` counts only where the
+    shell would expand it: not inside single quotes, not backslash-escaped, not ANSI-C ``$'...'``; a leading ``~`` is not a variable.
+    A rebuilt D46c argument has no quotes left in its value and is classified the same way."""
+    ref: set = set()
+    pend: set = set()
+    i, n = 0, len(raw)
+    sq = dq = False
+
+    def plain(name: str) -> None:
+        if assigned.get(name) is True:
+            pend.add("same-command-assign")
+        elif name in ("HOME", "PWD"):
+            pend.add("home-pwd")
+        else:
+            ref.add("variable")
+
+    while i < n:
+        c = raw[i]
+        if sq:
+            if c == "'":
+                sq = False
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" and not dq:
+            sq = True
+            i += 1
+            continue
+        if c == '"':
+            dq = not dq
+            i += 1
+            continue
+        if c == "`":
+            ref.add("substitution")
+            j = raw.find("`", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == "$":
+            nxt = raw[i + 1:i + 2]
+            if nxt == "'" and not dq:                   # ANSI-C quoting: a literal
+                j = i + 2
+                while j < n and raw[j] != "'":
+                    j += 2 if raw[j] == "\\" else 1
+                i = j + 1
+                continue
+            if nxt == "(":
+                ref.add("substitution")
+                depth, j = 0, i + 1
+                while j < n:
+                    if raw[j] == "(":
+                        depth += 1
+                    elif raw[j] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                i = j + 1
+                continue
+            if nxt == "{":
+                depth, j = 0, i + 1
+                while j < n:
+                    if raw[j] == "{":
+                        depth += 1
+                    elif raw[j] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                inner = raw[i + 2:j]
+                m = _X100_NAME.match(inner)
+                if m is None:
+                    ref.add("variable")                 # ${#X}, ${!X}, ${1}, ${@} ...: an ordinary variable
+                else:
+                    rest = inner[m.end():]
+                    if rest == "":
+                        plain(m.group(0))
+                    elif rest.startswith(":?") or rest.startswith("?"):
+                        pend.add("var-guarded")        # ${NAME:?...} / ${NAME?...}, whatever the name
+                    else:
+                        ref.add("variable")             # ${HOME:-x}, ${X:-y}, ${X#p} ...
+                i = j + 1
+                continue
+            m = _X100_NAME.match(raw, i + 1)
+            if m is not None:
+                plain(m.group(0))
+                i = m.end()
+                continue
+            if nxt and (nxt.isdigit() or nxt in "@*#?-$!"):
+                ref.add("variable")                     # $1, $@, $*, $#, $?, $-, $$, $!
+                i += 2
+                continue
+            i += 1
+            continue
+        if not dq:
+            if c in "*?":
+                pend.add("wildcard")
+            elif c == "[" and "]" in raw[i + 2:]:
+                pend.add("wildcard")
+        i += 1
+    return ref, pend
+
+
+def _x100_show(raw: str) -> str:
+    """The offending word as written, control characters escaped, cut at 60 characters (never a message-injection channel)."""
+    out = "".join(c if (c >= " " and c != "\x7f") else ("\\n" if c == "\n" else "\\x%02x" % ord(c)) for c in raw)
+    return out if len(out) <= _X100_SHOWN_MAX else out[:_X100_SHOWN_MAX] + "..."
+
+
+def _x100_rm_parse(args: List[Any]) -> Tuple[bool, List[Any]]:
+    """``_check_rm()``'s own option reading (the same test, parity-pinned by a differential test): (recursive?, the target words)."""
+    recursive = False
+    targets: List[Any] = []
+    opts_done = False
+    for a in args:
+        v = a.value
+        if not opts_done and v == "--":
+            opts_done = True
+            continue
+        if not opts_done and v.startswith("--"):
+            if v == "--recursive":
+                recursive = True
+            continue
+        if not opts_done and v.startswith("-") and len(v) > 1:
+            if "r" in v[1:] or "R" in v[1:]:
+                recursive = True
+            continue
+        targets.append(a)
+    return recursive, targets
+
+
+def _x100_rm_targets(args: List[Any], assigned: dict, hits: "_X100Hits", fed: bool) -> None:
+    recursive, targets = _x100_rm_parse(args)
+    if not recursive:
+        return
+    if fed:
+        hits.refuse.setdefault("xargs", "")
+    for t in targets:
+        raw = t.raw if isinstance(t, Word) else t.value
+        ref, pend = _x100_word(raw, assigned)
+        for c in ref:
+            hits.refuse.setdefault(c, _x100_show(raw))
+        hits.pending |= pend
+
+
+def _x100_track(cmd: Cmd, rest: List[Word], assigned: dict) -> None:
+    """Remember a NAME=literal that stands alone as a command (``X=/tmp/a; rm -rf "$X"``). An assignment in front of a command name does
+    not count for that command's own arguments (the shell expands them first). A command that rebinds a name makes it non-literal."""
+    if not rest:
+        for w in cmd.words:
+            m = _X100_ASSIGN.match(w.value)
+            if m:
+                literal = ("$" not in w.raw) and ("`" not in w.raw) and not m.group(2) and not m.group(3)
+                assigned[m.group(1)] = literal
+        return
+    if _base(rest[0].value) in _X100_REBINDERS:
+        for w in rest[1:]:
+            if _X100_NAME.fullmatch(w.value):
+                assigned[w.value] = False
+
+
+def _x100_find(rest: List[Word], hits: "_X100Hits") -> None:
+    words = rest[1:]
+    i = 0
+    while i < len(words):
+        if words[i].value in _X100_FIND_EXEC:
+            j = i + 1
+            sub: List[Word] = []
+            while j < len(words) and words[j].value not in _X100_FIND_END:
+                sub.append(words[j])
+                j += 1
+            inner = _strip_prefix(sub)
+            if inner and _base(inner[0].value) == "rm" and _x100_rm_parse(inner[1:])[0]:
+                hits.refuse.setdefault("find-exec", "")
+            i = j
+        i += 1
+
+
+def _x100_walk(text: str, depth: int, hits: "_X100Hits") -> None:
+    """Follows exactly the recursion analyze() follows (substitution bodies, sh -c / bash -c, eval, heredoc and herestring bodies fed to a
+    shell, echo/printf piped into a shell, subshells), and adds the find -exec branch. Reads only the command text. Raises on a fault."""
+    if depth > 8:
+        raise ValueError("x100: command nesting too deep to scan")
+    meta: dict = {}
+    commands, subs = lex(text, meta)
+    leftover = Counter(subs)
+    leftover.subtract(sub for c in commands for wd in c.words for sub in wd.subs)
+    for sub, count in leftover.items():
+        if count > 0:
+            _x100_walk(sub, depth + 1, hits)
+    argparens = {id(c): (p, g) for c, p, g in meta.get("argparens", [])}
+    assigned: dict = {}                 # variables are not exported into a nested shell: a body starts with none
+    pipe_script: Optional[str] = None
+    for cmd in commands:
+        for wd in cmd.words:
+            for sub in wd.subs:
+                _x100_walk(sub, depth + 1, hits)
+        feeds, pipe_script = pipe_script, None
+        rest = _strip_prefix(cmd.words)
+        _x100_track(cmd, rest, assigned)
+        if not rest:
+            continue
+        name = _base(rest[0].value)
+        if name == "rm":
+            skipped = cmd.words[:len(cmd.words) - len(rest)]
+            fed = any(_base(w.value) in ("xargs", "parallel") for w in skipped)
+            _x100_rm_targets(_paren_args(text, cmd, rest, argparens), assigned, hits, fed)
+        elif name == "find":
+            _x100_find(rest, hits)
+        if feeds is not None and _is_stdin_shell(rest):
+            _x100_walk(feeds, depth + 1, hits)
+        if cmd.op == "|" and name in ("echo", "printf"):
+            args = [a.value for a in rest[1:]]
+            while name == "echo" and args and re.fullmatch(r"-[neE]+", args[0]):
+                args.pop(0)
+            pipe_script = " ".join(args).replace("\\n", "\n")
+        elif cmd.op == "|" and cmd.bodies:
+            pipe_script = "\n".join(cmd.bodies)
+        if name in SHELLS:
+            for b in cmd.bodies:
+                _x100_walk(b, depth + 1, hits)
+            for j, a in enumerate(rest[1:], 1):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a.value) and j + 1 < len(rest):
+                    _x100_walk(rest[j + 1].value, depth + 1, hits)
+                    break
+        elif name == "eval":
+            _x100_walk(" ".join(a.value for a in rest[1:]), depth + 1, hits)
+
+
+def _x100_scan(text: str) -> "_X100Hits":
+    """The one walker (two call sites: the decision with the flag ON, after analyze() has passed; the after-the-verdict evaluation with the
+    flag OFF). ``text`` is what analyze() read (the command with ${IFS} read as a space)."""
+    hits = _X100Hits()
+    _x100_walk(text, 0, hits)
+    return hits
+
+
+def _x100_enforce(text: str, x: "_X100Ctx") -> None:
+    """Flag ON, analyze() has passed: refuse a recursive rm whose target is built. A fault here is NOT caught: it reaches the per-command
+    boundary, which REFUSES the command (X58 class a)."""
+    hits = _x100_scan(text)
+    x.pending = hits.first_pending()
+    first = hits.first_refuse()
+    if first is not None:
+        x.refused = first[0]
+        raise Deny(X100_TAG + first[0] + ":" + first[1])
+
+
+def _x100_decision(command: str, x: "_X100Ctx") -> Optional[str]:
+    """The X100 step of the hook path's decision (flag ON, :func:`decide` has returned None): None or the block reason. A command the
+    lexer cannot read was already decided by strict() (it refuses any recursive rm); one over the cap used strict() only. A FAULT is not
+    caught here: it reaches the per-command boundary, which REFUSES the command."""
+    text = _IFS.sub(" ", command)
+    if len(text) > MAX_ANALYSE_CHARS:
+        return None
+    try:
+        _x100_enforce(text, x)
+    except LexError:
+        # Fix round 1 (Diamond P3-1): a LexError from the rule is allowed ONLY when analyze() itself cannot read the command (strict() has
+        # then already decided it and refuses any recursive rm). If analyze() reads it and the rule's walker does not, the rule faulted:
+        # the flag is ON, so that is a REFUSAL like every other fault kind (it reaches the per-command boundary as a fault).
+        try:
+            analyze(text, cwd=None)
+        except LexError:
+            return None
+        except Deny:
+            pass
+        raise RuntimeError("x100 rule: the walker could not read a command that analyze() reads")
+    except Deny as d:
+        return str(d)
+    return None
+
+
+X100_MESSAGE_TAIL = ("An empty or wrong variable, a substitution, or a list fed in by find or xargs can turn a cleanup into a deletion "
+                     "somewhere else, so this form is refused (operator decision). To delete, write each path out in "
+                     "full in the command, quoted, after checking it is the folder you made: rm -rf '/private/tmp/.../my-scratch'. If "
+                     "you do not know the literal path, leave the folder in place and name it in your report.")
+
+
+def _x100_message_body(detail: str) -> str:
+    cls, _, shown = detail[len(X100_TAG):].partition(":")
+    if cls == "variable":
+        what = "a recursive `rm` whose target is built from a variable (`%s`)" % shown
+    elif cls == "substitution":
+        what = "a recursive `rm` whose target is built from a command substitution (`%s`)" % shown
+    elif cls == "xargs":
+        what = "a recursive `rm` whose targets are fed in by xargs or parallel"
+    else:
+        what = "a recursive `rm` whose targets are found by find -exec"
+    return "%s: %s.\n%s" % (HEADER, what, X100_MESSAGE_TAIL)
+
+
 # --- g76 human-confirm routes (operator ruling narrowed by the confirm-proof fix round, audit F3) ----
 # An agent's shell must not call the routes that take the operator's answer or the operator's confirm: the DSD submit route
 # (``/api/dsd/submit/<id>``), the Apps confirm / settings routes (``/api/apps/<id>/confirm|settings``) and the
@@ -1403,9 +1836,10 @@ def check_human_routes(text: str) -> None:
 # holds ``flags``, which includes the two SECURITY flags (confirm_proof,
 # dsd_submit_proof). An agent must not be able to switch them off by writing that file: the operator changes the
 # config through the dashboard's Config tab (a security flag turning OFF there needs a passed presence check).
-# TWO locations are protected (X58 re-home): the one the resolver gives NOW (a roots file in play) and the legacy default
-# (``config.DEFAULT_CONFIG_PATH``, the one place that constant is spelled), because a machine pointed at a new data root keeps
-# its old file until it is moved. Neither spelling lives in this file.
+# FOUR locations are protected, as a fixed UNION (see ``_config_paths``): the legacy default (``config.DEFAULT_CONFIG_PATH``, the one place
+# that constant is spelled), the neutral data root's, the renamed data root's (``_RENAMED_CONFIG_PATHS``, the two spellings that live in this
+# file, added before the folder is renamed), and the one the resolver gives NOW (a roots file in play). A machine pointed at a new data root
+# keeps its old file until it is moved, so the old spellings stay.
 # Blocked: the Edit / Write / MultiEdit / NotebookEdit tools aimed at the file, and a shell command that WRITES it
 # (redirect, tee, sed -i, perl -i, mv/cp/ln/install onto it, rm, truncate, dd of=, ed, jq -i, an interpreter whose
 # inline code / heredoc names it and writes). Reading it (cat, grep, jq, python json.load) passes.
@@ -1418,6 +1852,13 @@ CONFIG_FOOTER = ("The machine config file (config.json in the data root) holds t
                  "confirm-proof fix round). The roots pointer file (roots.toml) decides where that file is read from and is protected the "
                  "same way. The operator changes the config in the dashboard's Config tab. If an edit is "
                  "genuinely needed, ask the operator to make it.")
+#: Shown for a Bash refusal only (operator ruling coordinator's split by tool): an Edit / Write / MultiEdit / NotebookEdit
+#: refusal of the config or roots file shows CONFIG_FOOTER_TOOL, the text as it was before the sentence.
+CONFIG_FOOTER_TOOL = CONFIG_FOOTER
+CONFIG_FOOTER = CONFIG_FOOTER_TOOL + (" "
+                 "If your command only mentions this path inside content (for example a document or a test that names it) "
+                 "and does not write to the file, write that content with the Write or Edit tool instead; a write to the "
+                 "config file or the roots pointer file itself stays refused.")
 _CONFIG_EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 _CONFIG_WRITERS_ANY = {"tee", "rm", "unlink", "truncate", "ed", "ex", "shred", "mv", "chmod", "chown", "touch"}
 _CONFIG_WRITERS_LAST = {"cp", "install", "ln", "rsync", "dd"}
@@ -1455,13 +1896,29 @@ def _neutral_config_path() -> str:
     return os.path.join(_roots.NEUTRAL_DATA_ROOT, "config.json")
 
 
+#: The data root's NEW NAME is ``~/gnomon-sessions`` (the operator's ruling of 2026-10-31, plural; roadmap item keys
+#: migration-pre-cutover-guard-change-2026-10-28 and spec-2026-10-31-plural-name-and-precondition-4): its config file is protected in EVERY
+#: roots-file state, BEFORE the folder is renamed, so the guard needs no change on the day and a missing suffix fails
+#: ``(test not in this release)`` instead of the cut-over. The earlier singular spelling ``~/gnomon-session`` is KEPT as a second
+#: fixed spelling (dropping a protected spelling would narrow the guard, which is the operator's call; owner ruling A2 of 2026-10-31). Fixed
+#: literals (no import, so a broken install keeps them). The old spelling (``config.DEFAULT_CONFIG_PATH``) STAYS for the whole window the old
+#: folder exists, as a symlink or otherwise; a spelling is removed only in a change of its own, when that window ends.
+_RENAMED_CONFIG_PATHS = ("~/gnomon-sessions/config.json", "~/gnomon-session/config.json")
+
+
+def _renamed_config_paths() -> Tuple[str, ...]:
+    """The renamed data root's config files (fixed literals, the plural first; see :data:`_RENAMED_CONFIG_PATHS`)."""
+    return _RENAMED_CONFIG_PATHS
+
+
 def _config_paths() -> Tuple[str, ...]:
-    """Every protected spelling (``~`` form), the legacy default first. A fixed UNION of the legacy default, the neutral location and
-    the one the resolver gives now. A broken config module falls back to the neutral default."""
+    """Every protected spelling (``~`` form), the legacy default first. A fixed UNION of the legacy default, the neutral location, the renamed
+    data root's and the one the resolver gives now. A broken config module falls back to the neutral default."""
     out: List[str] = []
-    for fn in (_default_config_path, _neutral_config_path, _resolved_config_path):
+    for fn in (_default_config_path, _neutral_config_path, _renamed_config_paths, _resolved_config_path):
         try:
-            out.append(fn())
+            got = fn()
+            out.extend(got if isinstance(got, tuple) else (got,))
         except _CLASS_B_EXC:             # a broken install: the neutral default (the preamble has already signalled it)
             out.append(_NEUTRAL_CONFIG_FALLBACK)
     return tuple(dict.fromkeys(out))
@@ -2254,14 +2711,18 @@ def _fallback_message() -> str:
     return HEADER + ": " + FAULT_TEXT + ".\n" + REFUSAL_LIFT_SENTENCE
 
 
-def block_message(detail: str) -> str:
-    """The message the agent sees: the rule's own text, then the one standing sentence about who lifts a refusal."""
-    return _block_message_body(detail) + "\n" + REFUSAL_LIFT_SENTENCE
+def block_message(detail: str, tool_name: Optional[str] = None) -> str:
+    """The message the agent sees: the rule's own text, then the one standing sentence about who lifts a refusal. ``tool_name`` (the hook
+    payload's) selects the config footer without the Bash-only sentence when the refused call was an Edit / Write tool."""
+    return _block_message_body(detail, tool_name) + "\n" + REFUSAL_LIFT_SENTENCE
 
 
-def _block_message_body(detail: str) -> str:
+def _block_message_body(detail: str, tool_name: Optional[str] = None) -> str:
+    if detail.startswith(X100_TAG):
+        return _x100_message_body(detail)
     if detail.startswith(CONFIG_TAG):
-        return "%s: %s.\n%s" % (HEADER, detail[len(CONFIG_TAG):], CONFIG_FOOTER)
+        footer = CONFIG_FOOTER_TOOL if tool_name in _CONFIG_EDIT_TOOLS else CONFIG_FOOTER
+        return "%s: %s.\n%s" % (HEADER, detail[len(CONFIG_TAG):], footer)
     if detail.startswith(ROUTE_TAG):
         return "%s: %s.\n%s" % (HEADER, detail[len(ROUTE_TAG):], ROUTE_FOOTER)
     if detail.startswith(SIZE_TAG):
@@ -2330,6 +2791,12 @@ def _selftest_cases() -> Tuple[List[Any], List[Any]]:
     return must_allow, must_deny
 
 
+class _Notes(list):
+    """The class (b) notes list, carrying the X100 context as ``x100``: the flag as read ONCE inside the decision and the command,
+    handed back BY VALUE to main() for the after-the-verdict events (``_evaluate``'s own signature and return shape are unchanged)."""
+    x100: Optional["_X100Ctx"] = None
+
+
 def _evaluate(data: Any) -> Tuple[str, Optional[str], List[str]]:
     """The whole per-call decision for one parsed hook payload -> (kind, detail, class_b_notes); kind is one of
     ``allow`` / ``deny`` / ``fault`` / ``overrun``. Raises only for a fault OUTSIDE the decision (main() refuses on that too)."""
@@ -2337,7 +2804,7 @@ def _evaluate(data: Any) -> Tuple[str, Optional[str], List[str]]:
         return "allow", None, []
     ti = data.get("tool_input")
     tname = data.get("tool_name")
-    notes: List[str] = []
+    notes: List[str] = _Notes()
     if isinstance(tname, str) and tname in _CONFIG_EDIT_TOOLS:         # file-edit tools: only the config file
         def work_tool() -> Optional[str]:
             notes.extend(_preamble())    # class (b) region: command-independent inputs only (see _preamble)
@@ -2349,9 +2816,16 @@ def _evaluate(data: Any) -> Tuple[str, Optional[str], List[str]]:
             return "allow", None, []
         cwd = data.get("cwd")
 
+        xc = _X100Ctx()
+        notes.x100 = xc                  # type: ignore[attr-defined]
+
         def work_cmd() -> Optional[str]:
             notes.extend(_preamble())    # class (b) region ends at its return; nothing after it may reach an allow on a fault
-            return decide(command, cwd if isinstance(cwd, str) else None)
+            xc.capture(command)          # the ONE flag read, inside the bounded decision, before any rule runs
+            detail = decide(command, cwd if isinstance(cwd, str) else None)
+            if detail is None and xc.on:     # AFTER every other rule has passed, so their refusals keep their exact text
+                detail = _x100_decision(command, xc)
+            return detail
         detail = _bounded_call(work_cmd, hook=True)
     if detail is None:
         return "allow", None, notes
@@ -2546,6 +3020,120 @@ def _safe(fn: Any, *args: Any) -> None:
         pass
 
 
+def _x100_emit(outcome: str) -> None:
+    """ONE sub-outcome of the deny-guard hook feature (the vocabulary lives in feature_events.RM_GUARD_OUTCOMES). Bounded by the emitter
+    (EMIT_BOUND_S); never raises (callers wrap it in _safe); carries no command text."""
+    from .. import feature_events as _fe
+    _fe.emit_hook("claude:PreToolUse", outcome, kind="hooks")
+
+
+#: Fix round 1 (Diamond P1-1): the guard's own record of an OFF caused by an UNUSABLE machine config. The feature-events emitter fails OFF for
+#: the whole process in exactly those states, so its event is not enough. One JSON line per command class that would have been refused:
+#: {"ts", "class", "reason"}; never the command text. Bounded: at most X100_UNUSABLE_LOG_MAX_BYTES, then the file is moved to ``.old``
+#: (replacing the previous ``.old``), so the total stays under twice that. The operator-facing alert for a broken config is the config flags
+#: watcher; X101 live is a before-ON condition for X100.
+X100_UNUSABLE_LOG_MAX_BYTES = 1 << 18
+#: Fix round 2 (Diamond delta P1-1): the record write runs on its OWN daemon thread, joined for at most this long and then abandoned, so a
+#: stalled data-root filesystem can neither push the hook past the launcher's watchdog nor turn an allow into a BLOCK. (The scan has its own
+#: X100_SHADOW_BOUND_S; the two bounds add: start-up + decision + 0.05 + 0.5 + 0.2 + emit.)
+X100_RECORD_BOUND_S = 0.2
+
+
+def x100_unusable_log_path() -> str:
+    """``<data root>/x100/unusable-config-off.jsonl``, the data root from the roots resolver (not from the machine config, which is the
+    thing that is unusable)."""
+    try:
+        from ..config import runtime_root_default
+        root = runtime_root_default()
+    except _CLASS_B_EXC:                 # a broken install: the neutral default root (as guard_dir does)
+        root = os.path.expanduser("~/gnomon-data")
+    return os.path.join(root, "x100", "unusable-config-off.jsonl")
+
+
+def _x100_record_unusable(reason: str, cls: str) -> None:
+    """Append one record. Callers wrap it in _safe (it never changes a verdict); it never blocks (non-blocking, no-follow, regular file)."""
+    import time as _t
+    path = x100_unusable_log_path()
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    import stat as _st
+    if not _st.S_ISDIR(os.lstat(d).st_mode):          # fix round 2 (P3-3): a symlinked x100 directory is never followed (the record file's own rule)
+        return
+    try:
+        if os.lstat(path).st_size >= X100_UNUSABLE_LOG_MAX_BYTES:
+            os.replace(path, path + ".old")
+    except FileNotFoundError:
+        pass
+    rec = {"ts": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime()), "class": cls, "reason": str(reason)[:40]}
+    fd = _open_regular(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    try:
+        os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _x100_record_bounded(reason: str, cls: str) -> None:
+    """Fix round 2 (Diamond delta P1-1): :func:`_x100_record_unusable` on a daemon thread joined for at most X100_RECORD_BOUND_S, then abandoned.
+    Waits no longer than the bound and the thread's own exceptions are swallowed; the CALLER wraps this in _safe (a thread that cannot start loses
+    the record and never touches the verdict), so there is no broad handler of its own (the X58 AST rule)."""
+    def _run() -> None:
+        _safe(_x100_record_unusable, reason, cls)
+    t = threading.Thread(target=_run, name="x100-record", daemon=True)
+    t.start()
+    t.join(X100_RECORD_BOUND_S)
+
+
+def _x100_shadow_run(command: str, box: list) -> None:
+    """The thread body of the after-the-verdict evaluation: every exception is caught and handed back, never raised."""
+    try:
+        text = _IFS.sub(" ", command)
+        if len(text) > MAX_ANALYSE_CHARS:
+            box.append(None)            # over the cap the decision used strict() only: nothing to evaluate
+            return
+        try:
+            box.append(_x100_scan(text))
+        except LexError:
+            box.append(None)            # unparseable: strict() already decided it (it refuses any recursive rm)
+    except BaseException as exc:  # noqa: BLE001  the evaluation can NEVER touch the decision
+        box.append(exc)
+
+
+def _x100_shadow(x: "_X100Ctx") -> None:
+    """Flag read OFF and the command ALLOWED: evaluate the rule AFTER the verdict, on a daemon thread joined for at most
+    X100_SHADOW_BOUND_S, and record what it would have refused. Faults and overruns are recorded, never raised."""
+    box: list = []
+    t = threading.Thread(target=_x100_shadow_run, args=(x.command, box), name="x100-shadow", daemon=True)
+    t.start()
+    t.join(X100_SHADOW_BOUND_S)
+    if t.is_alive():
+        _x100_emit("rule-overrun")
+        return
+    res = box[0] if box else RuntimeError("no result")
+    if isinstance(res, BaseException):
+        _x100_emit("rule-fault")
+        return
+    first = res.first_refuse() if res is not None else None
+    if first is not None:
+        # an OFF that is only because the config is present but unusable is told apart from an OFF that was set or defaulted
+        if x.status == "unusable":
+            _safe(_x100_record_bounded, x.reason, first[0])        # fix round 1 (Diamond P1-1): independent of the emitter; fix round 2: bounded
+        _x100_emit(("unusable-config-would-refuse-" if x.status == "unusable" else "would-refuse-") + first[0])
+
+
+def _x100_after_verdict(x: "_X100Ctx", kind: str) -> None:
+    """Called by main() AFTER the verdict and message are written and flushed, inside _safe(): the X100 feature events, and the flag-OFF
+    evaluation. Nothing here can change the verdict or the exit status."""
+    if kind == "deny":
+        if x.refused:
+            _x100_emit("refused-" + x.refused)
+    elif kind == "allow" and x.command is not None:
+        if x.on:
+            if x.pending:
+                _x100_emit("allowed-pending-" + x.pending)
+        else:
+            _x100_shadow(x)
+
+
 def main(stdin=None, stderr=None) -> int:
     """X58: 0 = allow, 2 = refuse. After start-up there is NO path from a fault to an allow: ANY escape from the per-command
     decision (BaseException included), any overrun, and any fault in main() itself refuses. The refusal is decided here and its
@@ -2568,6 +3156,8 @@ def main(stdin=None, stderr=None) -> int:
     notes: List[str] = []
     sid = "unknown"
     ctx: dict = {}
+    tool_name: Optional[str] = None
+    xc = _X100Ctx()                      # replaced by the one _evaluate captured (if it ran far enough to capture)
     try:
         raw = stdin.read()
         try:
@@ -2579,6 +3169,8 @@ def main(stdin=None, stderr=None) -> int:
             if isinstance(data, dict):
                 s = data.get("session_id")
                 sid = s[:64] if isinstance(s, str) and s else "unknown"
+                tn = data.get("tool_name")
+                tool_name = tn if isinstance(tn, str) else None
                 c = ((data.get("tool_input") or {}) if isinstance(data.get("tool_input"), dict) else {}).get("command")
                 if isinstance(c, str):
                     import hashlib
@@ -2586,7 +3178,8 @@ def main(stdin=None, stderr=None) -> int:
         except BaseException:  # noqa: BLE001  (only the alert's context; never the verdict)
             pass
         kind, detail, more = _evaluate(data)
-        notes = notes + more
+        xc = getattr(more, "x100", None) or xc
+        notes = notes + list(more)
         if kind == "allow" and _deadline_fired:          # the final emit: a fired deadline is never an allow, whatever swallowed it
             kind, detail = "overrun", OVERRUN_TAG + "decision deadline fired"
     except _Deadline:
@@ -2595,7 +3188,7 @@ def main(stdin=None, stderr=None) -> int:
         kind, detail = "fault", FAULT_TAG + type(exc).__name__
     if kind in ("deny", "fault", "overrun"):
         try:
-            msg = block_message(detail if detail is not None else FAULT_TAG + "NoDetail")
+            msg = block_message(detail if detail is not None else FAULT_TAG + "NoDetail", tool_name)
         except BaseException:  # noqa: BLE001
             msg = _fallback_message()
         try:
@@ -2609,10 +3202,12 @@ def main(stdin=None, stderr=None) -> int:
         _safe(_emit_feature_event, "denied" if kind == "deny" else "refused")
         if kind != "deny":
             _safe(_signal_operator, "refused-" + kind, sid, ctx, detail or "", False)
+        _safe(_x100_after_verdict, xc, kind)         # its events, after the verdict is out
         return 2
     _safe(_emit_feature_event, "error" if notes else "ok")
     if notes:
         _safe(_signal_operator, "guard-degraded", sid, ctx, ",".join(notes), True)
+    _safe(_x100_after_verdict, xc, kind)             # its events and the flag-OFF evaluation, last, bounded
     return 0
 
 

@@ -2,7 +2,7 @@
 location, and deletion is allowed only at the owner.
 
 ``OWNERSHIP`` is the code form of the ENT-* rows of the spec (owner-scope, parent, substrate). It is an EXTENSION
-POINT with a guard (g34 (b)): ``tests/test_x13s2_invariants_i1_i5.py`` parses the spec's ENT nodes (a g25 reader with
+POINT with a guard (g34 (b)): ``(test not in this release)`` parses the spec's ENT nodes (a g25 reader with
 a floor) and fails when an ENT node has no row here, when a row's owner-scope disagrees with the spec text, or when a
 row names an ENT that is gone. A new entity therefore cannot be added to the model without saying who owns it.
 

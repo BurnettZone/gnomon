@@ -12,9 +12,10 @@ from typing import Any, Dict, Iterable, Optional
 from . import schedule, text as _text
 from .limits import LIMITS
 from .store import ID_RE, canonical, sha256_hex
+from .backup_job import PAIR_RE
 from .vocab import OTHER_SESSION, STAGE_1B, STAGE_2_LAUNCH, STAGE_2_TRIGGER, SCHEMA_VERSION
 
-PROPOSE_FIELDS = ("instance_id", "job_id", "title", "trigger", "action", "kind")
+PROPOSE_FIELDS = ("instance_id", "job_id", "title", "trigger", "action", "kind", "pair")
 ACTION_FIELDS = ("type", "text", "target_instance_id")
 #: the closed set of action types stage 1a registers (a set of ONE; checklist proposal action-type)
 ACTION_TYPES_1A = ("inject",)
@@ -71,8 +72,53 @@ def validate_proposal(args: Any, *, proposer: Optional[str], verified: bool, now
         raise Refusal("title", f"at most {LIMITS['title_max_chars']} characters")
     title = _text.clean_text(title).replace("\n", " ")[: LIMITS["title_max_chars"]] or "(untitled)"
     kind = args.get("kind", "general")
-    if kind != "general":
-        raise Refusal("kind", "an inject is kind 'general'; it is never kind backup")
+    if kind not in ("general", "backup"):
+        raise Refusal("kind", "must be 'general' (an inject) or 'backup' (a backup pair job)")
+    if kind == "backup":
+        # {kind: backup, pair: NAME}; the Scheduler builds the argv itself, nothing is job-supplied
+        if "action" in args:
+            raise Refusal("action", "a backup job takes no action: it names a pair and the Scheduler builds the command")
+        pair = args.get("pair")
+        if not isinstance(pair, str) or not PAIR_RE.match(pair):
+            raise Refusal("pair", r"required for kind backup; must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$")
+        action_out: Dict[str, Any] = {"type": "backup", "pair": pair}
+    else:
+        if "pair" in args:
+            raise Refusal("pair", "only a backup job names a pair")
+        action_out = _inject_action(args, proposer, job_id)
+    try:
+        trig = schedule.normalize_trigger(args.get("trigger"))
+    except schedule.TriggerError as exc:
+        raise Refusal(exc.field, exc.reason)
+    # --- limits (one table) ---
+    if existing_owner is not None and existing_owner != proposer:
+        raise Refusal("job_id", "this job id belongs to another agent")
+    n = active_counts.get(proposer, 0)
+    if n + 1 > LIMITS["max_active_jobs_per_owner"]:
+        raise Refusal("limit.max_active_jobs_per_owner", "too many active jobs for this agent",
+                      limit="max_active_jobs_per_owner", asked=n + 1, allowed=LIMITS["max_active_jobs_per_owner"])
+    if kind == "backup" and schedule.is_one_shot(trig):
+        raise Refusal("trigger", "a backup job is recurring; a one-shot trigger is not part of this job kind")
+    if schedule.is_one_shot(trig):
+        due = schedule.one_shot_epoch(trig)
+        if now - due >= LIMITS["one_shot_late_window_s"]:
+            raise Refusal("trigger.once_at", "that instant is already more than the late window "
+                          f"({LIMITS['one_shot_late_window_s']} s) in the past")
+    else:
+        gap = schedule.min_gap_s(trig, now, tz=tz)
+        if gap is not None:
+            if gap < LIMITS["min_fire_interval_s"]:
+                raise Refusal("limit.min_fire_interval_s", "fires more often than once in 5 minutes",
+                              limit="min_fire_interval_s", asked=int(gap), allowed=LIMITS["min_fire_interval_s"])
+            if kind == "general" and gap < LIMITS["min_inject_interval_s"]:
+                raise Refusal("limit.min_inject_interval_s", "a recurring inject must be at least 15 minutes apart",
+                              limit="min_inject_interval_s", asked=int(gap), allowed=LIMITS["min_inject_interval_s"])
+    return {"id": job_id, "title": title, "owner": proposer, "kind": kind, "trigger": trig,
+            "action": action_out, "schema_version": SCHEMA_VERSION}
+
+
+def _inject_action(args: Dict[str, Any], proposer: str, job_id: str) -> Dict[str, Any]:
+    """The validated inject action (unchanged rules; moved out of :func:`validate_proposal` so the backup kind can share it)."""
     action = args.get("action")
     if not isinstance(action, dict):
         raise Refusal("action", "required: {type: 'inject', text: ...}")
@@ -99,31 +145,4 @@ def validate_proposal(args: Any, *, proposer: Optional[str], verified: bool, now
     if screened:
         raise Refusal("action.text", "the harness would refuse this text (" + ", ".join(screened) + "); a line may "
                       "not start with a backslash command")
-    try:
-        trig = schedule.normalize_trigger(args.get("trigger"))
-    except schedule.TriggerError as exc:
-        raise Refusal(exc.field, exc.reason)
-    # --- limits (one table) ---
-    if existing_owner is not None and existing_owner != proposer:
-        raise Refusal("job_id", "this job id belongs to another agent")
-    n = active_counts.get(proposer, 0)
-    if n + 1 > LIMITS["max_active_jobs_per_owner"]:
-        raise Refusal("limit.max_active_jobs_per_owner", "too many active jobs for this agent",
-                      limit="max_active_jobs_per_owner", asked=n + 1, allowed=LIMITS["max_active_jobs_per_owner"])
-    if schedule.is_one_shot(trig):
-        due = schedule.one_shot_epoch(trig)
-        if now - due >= LIMITS["one_shot_late_window_s"]:
-            raise Refusal("trigger.once_at", "that instant is already more than the late window "
-                          f"({LIMITS['one_shot_late_window_s']} s) in the past")
-    else:
-        gap = schedule.min_gap_s(trig, now, tz=tz)
-        if gap is not None:
-            if gap < LIMITS["min_fire_interval_s"]:
-                raise Refusal("limit.min_fire_interval_s", "fires more often than once in 5 minutes",
-                              limit="min_fire_interval_s", asked=int(gap), allowed=LIMITS["min_fire_interval_s"])
-            if gap < LIMITS["min_inject_interval_s"]:
-                raise Refusal("limit.min_inject_interval_s", "a recurring inject must be at least 15 minutes apart",
-                              limit="min_inject_interval_s", asked=int(gap), allowed=LIMITS["min_inject_interval_s"])
-    return {"id": job_id, "title": title, "owner": proposer, "kind": "general", "trigger": trig,
-            "action": {"type": "inject", "target_instance_id": proposer, "text": cleaned},
-            "schema_version": SCHEMA_VERSION}
+    return {"type": "inject", "target_instance_id": proposer, "text": cleaned}

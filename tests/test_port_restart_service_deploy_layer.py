@@ -1,8 +1,7 @@
 """Owner ruling 2026-10-04 (port item 4): the restart_service allowlist is DEPLOY data, never the shipped file.
 
 The shipped ``verb_policy.toml`` stays neutral (``always = []``); a deployment layer with the same block shape that the
-live tree ships makes its named role allowlisted for every service, and nobody else. The real deployment file is staged
-for the cut-over under ~/gnomon-port-work/reroot/deploy/ (checked by reroot/check_deploy_verb_policy.py).
+live tree ships makes its named role allowlisted for every service, and nobody else. The real deployment file is not part of this release.
 """
 from gnomon.harness import verb_policy as VP
 

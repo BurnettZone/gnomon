@@ -33,6 +33,12 @@ factlattice = ["factlattice @ git+https://github.com/740Dave/factlattice"]
 # is built on Pydantic Evals. The harness core stays stdlib-only; only
 # `gnomon.evals` imports this.
 evals = ["pydantic-evals>=2.51"]
+# box-screen: pyte 0.8.2 plus wcwidth, unvendored, behind a small interface: the screen renderer of the
+# flag box_by_screen. The harness core stays stdlib-only; only gnomon.harness.box_screen imports them, and only when the flag is ON.
+# With the flag ON and either missing the launch is REFUSED, loudly. pyte is LGPL-3: an unmodified import; it is an optional extra, not bundled or vendored here.
+# wcwidth: the five captures replay identically on 0.2.14 (the framework Python) and
+# 0.9.4 (the measuring venv).
+box-screen = ["pyte==0.8.2", "wcwidth>=0.2.14,<1"]
 
 [tool.setuptools.packages.find]
 include = ["gnomon*"]

@@ -353,6 +353,10 @@ ALLOW = {
     ("deny_guard.py", "_rate_limited", "os-write-ref", "os.write"): 1,
     ("deny_guard.py", "_signal_operator", "os-write-ref", "os.write"): 2,
     ("deny_guard.py", "_run_entry", "os-write-ref", "os.write"): 1,
+    # the bounded record write of the X100 fix round 1/2 (guard-owned record of an OFF from an unusable config; reviewed in the c5e2150 Diamond): the
+    # fd comes from _open_regular (os.open + O_NOFOLLOW + O_NONBLOCK, refused unless fstat says a regular file) on <data root>/x100/unusable-config-off.jsonl,
+    # so it writes a regular-file fd, never a terminal.
+    ("deny_guard.py", "_x100_record_unusable", "os-write-ref", "os.write"): 1,
     ("deny_guard.py", "<module>", "os-write-ref", "os.write"): 1,   # module tail fallback: writes the refusal message to fd 2 (stderr) only, never a PTY fd
     ("operator_activity.py", "_atomic_write", "os-write-ref", "os.write"): 1,   # a log file
     ("operator_messages.py", "_write_line", "os-write-ref", "os.write"): 1,     # a log file
@@ -371,6 +375,18 @@ ALLOW = {
     ("launcher.py", "assemble_proxy", "fd-call", "HarnessProxy"): 1,
     ("launcher.py", "assemble_proxy", "fd-call", "SingleWriteSite"): 1,
     ("launcher.py", "main", "fd-call", "_set_default_winsize"): 1,
+    # X163 (box_by_screen, default OFF): read-only uses of the PTY master fd, each read before listing. ``pty_size_reader._read`` asks the kernel
+    # for the window size (TIOCGWINSZ: a query that fills a buffer and changes nothing) and unpacks the answer; ``BoxScreen`` is a pure emulator
+    # of the child's OUTPUT (its replies are collected in a list and never written: box_screen.py overrides write_process_input and the
+    # device reports). The launcher passes the fd only to the size reader. Nothing here writes a byte to the PTY.
+    ("box_screen.py", "pty_size_reader._read", "fd-call", "fcntl.ioctl"): 1,
+    ("box_screen.py", "pty_size_reader._read", "fd-call", "struct.unpack"): 1,
+    ("launcher.py", "assemble_proxy", "fd-call", "_bs.BoxScreen"): 1,
+    ("launcher.py", "assemble_proxy", "fd-call", "_bs.pty_size_reader"): 1,
+    # X121 (clear_line_for_compact_and_exit, default OFF): the save-before-clear log append. The fd is os.open(path, O_WRONLY|O_APPEND|O_CREAT|
+    # O_NOFOLLOW|O_NONBLOCK) on operator-line-cleared.jsonl in the session folder and is refused unless fstat says a regular file, so it
+    # writes a regular-file fd, never a terminal.
+    ("line_clear.py", "append_entry", "os-write-ref", "os.write"): 1,
     ("writer.py", "__init__", "os-write-ref", "os.write"): 1,                   # the default writer arg
     ("writer.py", "_write", "fd-call", "self._writer"): 1,                      # THE write site
     ("writer.py", "write_keys", "prim", "_write"): 1,

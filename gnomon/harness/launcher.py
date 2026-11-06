@@ -891,6 +891,11 @@ def resolve_harness_settings(
     # present ONLY when ON, so with the flag OFF this dict is exactly what it was.
     if flags.flag("waiting_on_operator_alert", config=mc):
         resolved["waiting_on_operator_alert"] = True
+    # the permission box read off a rendered screen (a SECURITY flag, default OFF, ON only on the operator's word with a
+    # presence check). Machine config only (never launch.json or a profile, which the session can write); the key is present ONLY when
+    # ON, so with the flag OFF this dict is exactly what it was.
+    if flags.flag("box_by_screen", config=mc):
+        resolved["box_by_screen"] = True
     # machine config only (never launch.json, which the session can write); the key is present ONLY when ON, so with the flag
     # OFF this dict is exactly what it was. ON also retires idle_snooze (rule-removed): the verb is not advertised.
     if flags.flag("open_work_list", config=mc):
@@ -1444,6 +1449,18 @@ def validate_confirm_compact_config(cfg: Dict[str, Any]) -> Tuple[bool, Optional
     return bool(raw_on), timeout
 
 
+def _box_alert_text(instance_id: Any, held: Any, held_seconds: Any, cause: Optional[str]) -> str:
+    """alert-text, closed wording, no screen text: what the harness knows and nothing more."""
+    from .box_screen import CAUSE_CODES, CAUSE_OTHER_HOLD
+
+    code = cause if cause in CAUSE_CODES else CAUSE_OTHER_HOLD
+    try:
+        minutes = int(float(held_seconds or 0) // 60)
+    except (TypeError, ValueError):
+        minutes = 0
+    return f"{instance_id or 'session'}: {int(held or 0)} held line(s), the oldest waiting {minutes} minutes. Cause: {code}."
+
+
 def assemble_proxy(
     spawn_result: SpawnResult,
     *,
@@ -1536,9 +1553,20 @@ def assemble_proxy(
             alerts_dir=h.get("alerts_dir") if h.get("alerts") else None,
             record=lambda what, **f: gate.record("modal-guard", what=what, **f),
             typed_here=lambda: op_ctx.typed_here_seconds())     # op_ctx is built further down; read late
+    # (flag box_by_screen, machine config only; the key is present in ``h`` ONLY when ON): the rendered-screen reader of the
+    # permission box. It needs modal_hold (the hold it feeds). With the key absent nothing is imported and the guard is built as before.
+    box_screen_obj = None
+    if h.get("box_by_screen") and modal_on:
+        from . import box_screen as _bs
+
+        box_screen_obj = _bs.BoxScreen(size_reader=_bs.pty_size_reader(spawn_result.master_fd))
     modal_guard = _ModalGuard(
         session_dir, on_event=lambda what, **f: gate.record("modal-guard", what=what, **f),
-        close_margin=float(h.get("modal_close_margin_seconds", _CLOSE_MARGIN)), waiting=waiting_hooks)
+        close_margin=float(h.get("modal_close_margin_seconds", _CLOSE_MARGIN)), waiting=waiting_hooks,
+        **({} if box_screen_obj is None else {
+            "box": box_screen_obj,
+            "box_notice": lambda text: (tap_ref.get("tap") or tap_ref.get("registry")).feedback(text)
+            if (tap_ref.get("tap") or tap_ref.get("registry")) is not None else None}))
     if modal_on:
         gate.modal_check = modal_guard.check
         gate.modal_note_write = modal_guard.note_write
@@ -1556,17 +1584,40 @@ def assemble_proxy(
             if h.get("alerts") and h.get("alerts_dir"):
                 from .. import alerts as _alerts
 
+                body = str(info.get("label") or "harness text is held behind a dialog")
+                if box_screen_obj is not None:
+                    # alert-text: closed wording, a cause code, no screen text, no route
+                    body = _box_alert_text(instance_id, info.get("held"), info.get("held_seconds"),
+                                           modal_guard.hold_cause() if info.get("why") == "dialog" else None)
                 # F4: handed to a bounded worker queue (drop-and-count on overflow) so the pump thread can never
                 # block on alert I/O; F3: a failure there is a log line + a counter, never silent.
                 _alerts.submit_producer(
                     "stuck-hold",
                     "harness:" + str(instance_id or "unknown"), "warning",
                     f"Held text is stuck in {instance_id or 'a session'}",
-                    str(info.get("label") or "harness text is held behind a dialog"),
+                    body,
                     "intelligences", key="stuck-hold:" + str(instance_id or ""),
                     store=_alerts.AlertStore(h["alerts_dir"]))
 
         gate.on_modal_stuck = _on_modal_stuck
+
+        if box_screen_obj is not None:
+            def _on_dialog_held(info: Dict[str, Any]) -> None:
+                # a line was just held. When the hold is the screen reader's UNKNOWN (not a plain box that is up), raise the
+                # alert now, with the cause; a plain box that is up has its own alert and the stuck-hold at 1800 s.
+                cause = modal_guard.hold_cause()
+                if cause in (None, "box-up") or not (h.get("alerts") and h.get("alerts_dir")):
+                    return
+                from .. import alerts as _alerts
+
+                _alerts.submit_producer(
+                    "box-unknown", "harness:" + str(instance_id or "unknown"), "warning",
+                    f"Gnomon cannot tell if a permission box is up in {instance_id or 'a session'}",
+                    _box_alert_text(instance_id, info.get("held"), 0, cause),
+                    None, key="box-unknown:" + str(instance_id or ""),
+                    store=_alerts.AlertStore(h["alerts_dir"]), macos=False)      # dashboard only: no Mac notification
+
+            gate.on_dialog_held = _on_dialog_held
 
         def _on_broadcast_held(info: Dict[str, Any]) -> None:
             # g79: the operator's own broadcast / DM waits like any other harness write; tell him so
@@ -1954,6 +2005,9 @@ def assemble_proxy(
     )
     compact_gate_ref["gate"] = compact_gate
     compact_gate.modal_check = lambda: gate._modal_reason()  # round 4 P2: never restore a line into a dialog
+    # (F2): that forwarder answers "no dialog" when the gate has no reader at all (modal hold off); X121 must not read
+    # that as "no box", so it asks whether a reader stands behind it.
+    compact_gate.modal_present = lambda: gate.modal_check is not None
 
     # D15 amendment: the DSD-answer notice inbox (built with the actuator).
     from .notice_inbox import DsdNoticeInbox
@@ -2345,7 +2399,7 @@ def assemble_proxy(
         # emits >1 KB and blocks before its PreCompact hook is LIVE-ONLY (proven
         # in the re-flight); this wiring removes the pump-starvation deadlock a
         # naive block would cause, and the audit's real-pty starvation probe
-        # (tests/test_confirm_poll_realpty.py) proves it for a blocking-write child.
+        # ((test not in this release)) proves it for a blocking-write child.
         import select as _select
 
         def _confirm_poll(remaining: float) -> bool:
@@ -2856,6 +2910,22 @@ def main(argv: Optional[list] = None) -> int:  # pragma: no cover - real PTY/hub
         machine_config, stall_override = _load_machine_context(instance_id)
         harness = resolve_harness_settings(cfg, session_dir, machine_config=machine_config,
                                            profile_override=stall_override)
+        if harness.get("box_by_screen"):
+            # launch refusal: with the flag ON the renderer MUST import. If it cannot, no session starts, the flag is NOT
+            # turned off and the old check is NOT run in its place (that is the path by which a harness line can approve a prompt).
+            from . import box_screen as _bs
+
+            try:
+                _bs.require_renderer()
+            except _bs.RendererUnavailable as exc:
+                from .. import alerts as _alerts
+
+                rec = _bs.record_launch_refusal(
+                    instance_id, str(exc), alerts_dir=_alerts.default_dir(getattr(machine_config, "runtime_root", None)),
+                    alerts_on=bool(harness.get("alerts")))
+                for e in rec["errors"]:
+                    sys.stderr.write(f"gnomon harness: could not record the launch refusal ({e})\n")
+                raise
         # relaunch_derives_resume_keys (default OFF = every line below is skipped, byte-for-byte the previous
         # launch). Read ONCE here; launch.json ``flags`` > machine config > registry default.
         # A missing or broken resume_keys module (a partial checkout, a land that copied launcher.py first) must leave

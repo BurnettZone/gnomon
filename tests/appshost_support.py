@@ -134,6 +134,49 @@ def free_range(n: int = 6) -> int:
     raise RuntimeError("no free port range")
 
 
+#: ports a ForeignListener is holding ON PURPOSE: a refusal for one of these is what the test asked for, so
+#: :func:`retrying_propose_install` never re-picks it (a port taken by CHANCE is not in this set).
+HELD_ON_PURPOSE: Set[int] = set()
+#: how many times a proposal re-picks a preferred port that was taken between the fixture's pick and the host's check
+PORT_REPICKS = 4
+
+
+def retrying_propose_install(host, log: List[int], repicks: int = PORT_REPICKS) -> None:
+    """Make ``host.propose_install`` survive the fixture's pick-close-reuse race.
+
+    :func:`free_port` binds port 0, reads it and closes; ``AppsHost._assign_port`` tests the port again later, and on a
+    loaded machine another process can take it in between. With no port range configured the host then refuses with
+    "no free preferred port, and the Gnomon port range is not set". That refusal is right (the product is unchanged);
+    the fixture's pick was stale. So when the refusal is exactly that one, the preferred port in the manifest FILE is
+    replaced by a fresh :func:`free_port` and the proposal is made again, at most ``repicks`` times; every re-pick is
+    recorded in ``log``. A port a ForeignListener holds on purpose is not re-picked, and any other refusal, or a
+    manifest that cannot be rewritten, is returned as it came. After the last attempt the last refusal is returned
+    whole, so the reason stays in the caller's assert message."""
+    real = host.propose_install
+
+    def propose_install(manifest_path, actor):
+        r = real(manifest_path, actor)
+        for _ in range(repicks):
+            if r.get("ok") or r.get("field") != "preferred_port" or "no free preferred port" not in str(r.get("error")):
+                return r
+            try:
+                with open(manifest_path) as fh:
+                    m = json.load(fh)
+                old = m["preferred_port"]
+                if not isinstance(old, int) or old in HELD_ON_PURPOSE:
+                    return r
+                m["preferred_port"] = free_port()
+                with open(manifest_path, "w") as fh:
+                    json.dump(m, fh, indent=2)
+            except (OSError, ValueError, KeyError, TypeError):
+                return r
+            log.append(old)
+            r = real(manifest_path, actor)
+        return r
+
+    host.propose_install = propose_install
+
+
 class FakeLaunchd:
     """An in-memory launchd. ``calls`` records every operation (label + verb) in order."""
 
@@ -270,6 +313,9 @@ class Env:
                              services=lambda: dict(self.services), port_range=(lambda: port_range),
                              source_roots=(ROOT,), binding_on=lambda: binding_on, start_settle_s=3.0,
                              open_wait_s=5.0, require_digest=False, **kw)
+        #: the preferred ports re-picked by :func:`retrying_propose_install` (empty when no race was met)
+        self.port_retries: List[int] = []
+        retrying_propose_install(self.host, self.port_retries)
 
     def write_machine_config(self) -> None:
         """The wrapper subprocess reads the machine config (services) under its HOME."""
@@ -327,9 +373,9 @@ class Env:
 
         a = actor or Actor(VIEWER_ACTOR, False)
         r = self.host.propose_install(manifest_path, Actor("agent-x", False))
-        assert r["ok"], r
+        assert r["ok"], f"propose_install refused {manifest_path} after re-picking the port {len(self.port_retries)} time(s): {r}"
         c = self.host.confirm(r["app_id"], a, values or {})
-        assert c["ok"], c
+        assert c["ok"], f"confirm refused {r['app_id']}: {c}"
         return r["app_id"]
 
     def wait_status(self, app_id: str, want, timeout: float = 15.0) -> Dict[str, Any]:
@@ -375,11 +421,14 @@ class ForeignListener:
         code = ("import socket,time\n"
                 f"s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('127.0.0.1',{port}));"
                 "s.listen(5);print('up',flush=True)\nwhile True: time.sleep(1)\n")
+        self.port = port
+        HELD_ON_PURPOSE.add(port)
         self.proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.proc.stdout.readline()
         self.pid = self.proc.pid
 
     def close(self) -> None:
+        HELD_ON_PURPOSE.discard(self.port)
         self.proc.kill()
         self.proc.wait(5)
 

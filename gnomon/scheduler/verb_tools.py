@@ -42,7 +42,9 @@ SCHED_VERB_TOOLS: List[Dict[str, Any]] = [
             "ONE of {\"once_at\": \"2026-10-10T14:00:00Z\"} (a UTC instant) | {\"times\": [\"06:10\"], \"weekdays\"?: "
             "[\"mon\"]} (local time) | {\"every_minutes\": 30} | {\"cron\": \"m h dom mon dow\"}; action = "
             "{\"type\": \"inject\", \"text\": \"...\"} (at most 1,000 characters; control characters are stripped; may "
-            "not start with '!'). Limits: 20 active jobs per agent; no job more often than every 5 minutes; a recurring "
+            "not start with '!'). Or a BACKUP job: kind=\"backup\" with pair=NAME instead of action; at the trigger the Scheduler runs "
+            "the Backup plug-in's `run --pair NAME` (a recurring trigger only; the operator also pins backup.py and that pair's entry "
+            "when confirming, and a later change to either needs a new confirmation). Limits: 20 active jobs per agent; no job more often than every 5 minutes; a recurring "
             "inject at least every 15 minutes. Refused: a script, an agent launch, boot/login triggers, and any session "
             "but your own. Reusing an existing job_id proposes a CHANGE that needs re-confirmation."
         ),
@@ -52,9 +54,11 @@ SCHED_VERB_TOOLS: List[Dict[str, Any]] = [
                 "job_id": _ID,
                 "title": {"type": "string", "description": "A short plain title shown in the Scheduler tab."},
                 "trigger": {"type": "object", "description": "Exactly one trigger form (see the tool description)."},
-                "action": {"type": "object", "description": "{\"type\": \"inject\", \"text\": \"...\"}"},
+                "action": {"type": "object", "description": "{\"type\": \"inject\", \"text\": \"...\"}; omit for kind backup"},
+                "kind": {"type": "string", "enum": ["general", "backup"], "description": "general (default, an inject) or backup."},
+                "pair": {"type": "string", "description": "kind backup only: the pair name in the Backup plug-in's pairs.json."},
             },
-            "required": ["job_id", "title", "trigger", "action"],
+            "required": ["job_id", "title", "trigger"],
         },
     },
     {

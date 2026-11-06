@@ -31,7 +31,8 @@ Refusals, applied ONLY to the agent's own ``request_compact`` (SELF origin):
    2026-09-29 20:45:29Z: a self ``request_compact`` fired while the operator was
    mid-typing; the typed ``/compact`` + directive merged into his partial line
    and was submitted as an ordinary message (no compaction). Refused with
-   NOTHING typed (so the ESC ESC can never destroy operator text); the agent
+ NOTHING typed (so, for this refusal, the ESC ESC cannot destroy operator text; with the flag ON
+   the ENGAGED commands save the text first and then clear it, see below); the agent
    re-calls once the line is empty. NOT overridable by ``ch_approved`` (it is not
  a policy refusal; it protects the operator's keystrokes). D3 bounds
    the hold for a ``partial`` line whose text is exactly known: see below.
@@ -69,13 +70,32 @@ the compact proceeds with the ESC ESC clear, and after the compaction completes
 the harness puts the text back in the operator's input line WITHOUT pressing Enter
 (:meth:`CompactGate.on_post_compact`). Under 10 minutes idle, or when the text is
 not exactly known (a punted / pasted / ``\command`` line), the hold is as before.
+That second case has NO time-based end (``d3-takeover-scope-2026-10-28``),
+so the refusal promises the 10-minute takeover only when idle time is the one thing
+missing, and every ``operator-line-busy`` refusal records ``takeover_blocked`` (one of
+:data:`TAKEOVER_BLOCKERS`), ``line_state``, ``operator_idle_seconds`` and
+``line_inexact_cause`` / ``line_read_error`` (``d3-refusal-truth-invariant-2026-10-28``).
 A failed restore leaves the text in that file and is logged LOUDLY
 (``operator-line-restore``, decision ``failed`` / ``not-restored``).
+
+ (flag ``clear_line_for_compact_and_exit``, default OFF; :mod:`gnomon.harness.line_clear`): with the flag ON, the
+agent's own compact (and its own ``/exit`` inject, see the actuator) no longer wait on a line the D3 takeover cannot take: if no
+box or dialog is up, the operator's text is SAVED (``operator-line-cleared.jsonl``, fsynced), then cleared with the ESC ESC, and
+the command goes ahead, whatever the idle time and whether or not the tap reads the text exactly (an inexact line is saved as far
+as the tap knows it, ``exact`` false with its cause code). A box or dialog that is up (or a dialog reader that fails) refuses the
+command instead (**dialog-open**): nothing typed, nothing cleared, nothing saved. With NO dialog reader at all (modal hold off) the
+commands are not engaged and behave as before (a compact is refused line-busy, an /exit is line-held): no reader is not "no box". The D3 takeover above is unchanged and still
+goes first for the line it can take.
 
 Override (unchanged): ``ch_approved=True`` plus a non-empty ``approval_note`` saying what the
 operator approved. ``ch_approved=True`` with a blank/missing note is itself refused
 (**override-without-note**). A used override is logged (``compact-override``).
 Every refusal is logged (``compact-refused``) with a ``reason``.
+The override lifts ONLY the policy refusals above (confirm-twice, no-reading, stale-directive,
+handover-newer-than-directive). It does NOT lift **operator-line-busy** (item 4) and it does NOT lift
+**dialog-open**: both protect the operator's keystrokes or an open permission box, and both are refused
+BEFORE the override is read (the refusal's closing sentence says the same). In
+:meth:`CompactGate.check` the line-hold and dialog refusals ``return`` ahead of every override branch.
 
 SELF-origin ``inject`` screening (re-audit 2026-09-29):
 
@@ -136,10 +156,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import line_clear as _lc
 from .constants import ACTIONABLE_THRESHOLD
 from .leading_bang import has_control_bytes, has_leading_bang, screen_text  # noqa: F401  (re-exported; the rules live in the leaf: r2c shared screen)
 
 RULE_REF = "session-end compact procedure (timing; pilot ruling 2026-09-29)"
+RULE_X121 = "gnomon: (clear the operator's line and go ahead)"
 
 REASON_BELOW = "below-threshold"  # legacy: no longer produced (D50 removed the floor)
 REASON_NO_READING = "no-reading"
@@ -160,6 +182,8 @@ REASON_CONFIRM = "confirm-twice"
 REASON_CONFIRM_NEEDS_REASON = "confirm-needs-reason"
 #: D3: the operator's unsent text could not be persisted, so nothing is cleared.
 REASON_LINE_SAVE_FAILED = "operator-line-save-failed"
+#: a permission box or dialog is up (or the reader failed): the compact / exit is refused, nothing typed or cleared.
+REASON_DIALOG_OPEN = _lc.REASON_DIALOG_OPEN
 
 #: from this reading upward no confirmation is needed (a reason, if
 #: given, is still logged). Below it the first request is refused softly.
@@ -175,6 +199,19 @@ CONFIRM_WINDOW_SECONDS = 1800.0
 #: D3: a partial operator line is taken over (text saved, compact, text
 #: restored) only after this many seconds without a real operator keystroke (10 min).
 LINE_TAKEOVER_IDLE_SECONDS = 600.0
+
+#: ``d3-takeover-scope-2026-10-28``:
+#: which takeover condition blocked an ``operator-line-busy`` refusal, recorded on every such refusal. ONLY
+#: ``idle-under-threshold`` is ended by waiting; the refusal promises the 10-minute takeover for that one alone.
+BLOCK_NO_CONTROL = "no-line-control"
+BLOCK_NO_SESSION_DIR = "no-session-dir"
+BLOCK_NOT_PARTIAL = "line-not-partial"
+BLOCK_TEXT_NOT_EXACT = "text-not-exact"
+BLOCK_IDLE_UNKNOWN = "idle-unknown"
+BLOCK_IDLE_UNDER = "idle-under-threshold"
+BLOCK_UNREADABLE = "line-unreadable"
+TAKEOVER_BLOCKERS = (BLOCK_NO_CONTROL, BLOCK_NO_SESSION_DIR, BLOCK_NOT_PARTIAL, BLOCK_TEXT_NOT_EXACT,
+                     BLOCK_IDLE_UNKNOWN, BLOCK_IDLE_UNDER, BLOCK_UNREADABLE)
 #: Where the operator's saved unsent text is persisted, in the session dir.
 SAVED_LINE_FILENAME = "operator-line-saved.json"
 #: D50fix P2-4: a pending restore is bound to ITS compact by time: a post-compact
@@ -341,6 +378,12 @@ class GateVerdict:
     takeover_path: Optional[str] = None
     takeover_id: Optional[str] = None
     takeover_saved_ts: Optional[float] = None
+    #: ``d3-takeover-scope-2026-10-28``: on an ``operator-line-busy`` refusal, why the D3
+    #: takeover did not apply (see :meth:`CompactGate._takeover_decision`); recorded with the refusal.
+    line_hold: Optional[Dict[str, Any]] = None
+    #: set when the compact may proceed over the operator's line that was SAVED to ``line_clear.path`` (the
+    #: actuator forces the ESC ESC clear and then calls :meth:`CompactGate.commit_clear` / :meth:`CompactGate.cancel_clear`).
+    line_clear: Optional[_lc.ClearPlan] = None
 
     @property
     def error(self) -> str:
@@ -493,6 +536,23 @@ class TapLineControl:
         tap = self._tap()
         return tap.unsent_text() if tap is not None else None
 
+    def inexact_cause(self) -> Optional[str]:
+        """Why the tap cannot reproduce the line exactly (codes only, never text), or ``None``."""
+        tap = self._tap()
+        f = getattr(tap, "unsent_text_unknown_cause", None) if tap is not None else None
+        return f() if callable(f) else None
+
+    def unsent_fragment(self) -> str:
+        """what the tap knows of a line it cannot reproduce exactly (\"\" when it knows nothing)."""
+        tap = self._tap()
+        f = getattr(tap, "unsent_fragment", None) if tap is not None else None
+        return f() if callable(f) else ""
+
+    def fragment_truncated(self) -> bool:
+        """True when :meth:`unsent_fragment` kept only the first 64 KiB."""
+        tap = self._tap()
+        return bool(getattr(tap, "fragment_truncated", False)) if tap is not None else False
+
     def clear_unsent(self) -> None:
         tap = self._tap()
         if tap is not None:
@@ -575,7 +635,26 @@ class CompactGate:
         #: names an open dialog the saved line is NEVER typed; it stays pending and :meth:`tick_restore`
         #: retries once the dialog has closed AND the line is empty.
         self.modal_check: Optional[Callable[[], Optional[str]]] = None
+        #: (F2): ``() -> bool``, True when a REAL dialog reader stands behind ``modal_check`` (the launcher's
+        #: ``modal_check`` forwards to the injection gate's reader, which is ABSENT when the modal hold is off: it then answers
+        #: "no dialog" because it cannot see, not because none is open). ``None`` = the reader is taken as present.
+        self.modal_present: Optional[Callable[[], bool]] = None
         self._restore_waits_for_dialog = False
+        #: (P2-1): the save of a DROPPED engaged command (paused, deferred): the same text is not appended again by a retry.
+        self._dropped_save: Optional[Dict[str, Any]] = None
+        #: (P3-2): entries (text typed on the operator's line after his earlier text was saved) that could NOT be
+        #: appended. Kept HERE, not only in the tap (a later Enter on the empty prompt resets the tap), and retried by
+        #: :meth:`flush_unsaved` until they are in the file. Empty (and never touched) with the flag OFF.
+        #: THREADING: only the single pump thread may touch this list (the control channel and every ticker run there; so do
+        #: clear_decision, persist_clear, commit_clear and tick_restore). A second thread calling flush_unsaved breaks the at-most-one
+        #: invariant (a duplicate entry in the file, or an IndexError on the pop). Nothing here takes a lock, by design.
+        #: At most ONE entry is ever held: a new clear (persist_clear, and clear_decision before it) first flushes this list and is
+        #: refused while it is not empty, so a second window save can only fail after a clear that itself needed an empty list.
+        self._unsaved_window: List[Dict[str, Any]] = []
+        #: True while the retries are failing (one record per failing streak, not one per tick).
+        self._late_save_failing = False
+        #: True once the operator has been shown the one terminal line for the current failing streak (reset by a successful flush).
+        self._refusal_notified = False
         # line-hold source: explicit, else the ContextMonitor the gate
         # already reads from (production wires ``read_context=monitor.read_now``,
         # and the monitor owns the operator line-state + silence clock the stall
@@ -716,25 +795,394 @@ class CompactGate:
     # -- D3: the half-typed operator line --------------------------------
 
     def _takeover_plan(self) -> Optional[str]:
-        """The operator's exact unsent text when the D3 takeover is allowed NOW
-        (a ``partial`` line whose text the tap knows exactly, the operator idle for
-        at least ``takeover_idle_seconds``, and a session dir to persist it in),
-        else ``None`` (the hold stays as before)."""
+        """The operator's exact unsent text when the D3 takeover is allowed NOW, else ``None``."""
+        return self._takeover_decision()[0]
+
+    def _takeover_decision(self) -> Tuple[Optional[str], Dict[str, Any]]:
+        """``(text, why)``: the operator's exact unsent text when the D3 takeover is allowed NOW (a
+        ``partial`` line whose text the tap knows exactly, the operator idle for at least
+        ``takeover_idle_seconds``, and a session dir to persist it in), else ``None`` (the hold stays).
+
+ ``why`` says which condition blocked it (``d3-takeover-scope-2026-10-28``):
+        ``takeover_blocked`` is one of :data:`TAKEOVER_BLOCKERS` (``None`` when the takeover applies),
+        with ``line_state``, ``operator_idle_seconds``, ``line_inexact_cause`` (the tap's own cause code
+        for a line it cannot reproduce, never the line) and ``line_read_error`` (the exception class when
+        the line could not be read). Order: the line STATE is judged first (a non-partial hold has its own
+        end, see :meth:`_line_busy_tail`), then the session dir, then the TEXT, then the idle time: an
+        inexact line is never taken over, however long the operator is away, so waiting is not what it
+        needs and the refusal must not say it is. The allow conditions are the same as before."""
+        why: Dict[str, Any] = {"takeover_blocked": None, "line_state": None, "operator_idle_seconds": None,
+                               "line_inexact_cause": None, "line_read_error": None}
         ctl = self._line_control
-        if ctl is None or not self._session_dir:
+        if ctl is None:
+            why["takeover_blocked"] = BLOCK_NO_CONTROL
+            return None, why
+        try:
+            state = ctl.line_state()
+            why["line_state"] = state
+            idle = _finite(ctl.idle_seconds())
+            why["operator_idle_seconds"] = None if idle is None else round(idle, 1)
+            if state != "partial":
+                why["takeover_blocked"] = BLOCK_NOT_PARTIAL
+                return None, why
+            if not self._session_dir:
+                why["takeover_blocked"] = BLOCK_NO_SESSION_DIR
+                return None, why
+            text = ctl.unsent_text()
+            if not isinstance(text, str) or not text:
+                why["takeover_blocked"] = BLOCK_TEXT_NOT_EXACT
+                cause = getattr(ctl, "inexact_cause", None)
+                why["line_inexact_cause"] = cause() if callable(cause) else None
+                return None, why
+            if idle is None:
+                why["takeover_blocked"] = BLOCK_IDLE_UNKNOWN
+                return None, why
+            if idle < self.takeover_idle_seconds:
+                why["takeover_blocked"] = BLOCK_IDLE_UNDER
+                return None, why
+        except Exception as exc:  # noqa: BLE001 - an unreadable line is a held line
+            why["takeover_blocked"] = BLOCK_UNREADABLE
+            why["line_read_error"] = type(exc).__name__
+            return None, why
+        return text, why
+
+    def _line_busy_tail(self, why: Dict[str, Any]) -> str:
+        """The end of an ``operator-line-busy`` refusal: what ends THIS hold, per blocker, and nothing more
+ (``d3-refusal-truth-invariant-2026-10-28``). Only ``idle-under-threshold`` promises the
+        10-minute takeover; ``line-not-partial`` with an ``unknown`` line names the operator-silence release
+        (line_hold.py: an unknown line is released after ``unknown_after_seconds`` of silence)."""
+        mins = f"{self.takeover_idle_seconds / 60:g}"
+        blocked = why.get("takeover_blocked")
+        submit = "The hold ends when the operator submits or clears the line"
+        if blocked == BLOCK_IDLE_UNDER:
+            return ("Wait until the operator's line is empty (they submit or clear it) or they have been idle "
+                    f"{mins} minutes (then the harness saves their text, compacts and restores it), then call "
+                    "request_compact again.")
+        if blocked == BLOCK_NOT_PARTIAL:
+            if why.get("line_state") == "unknown":
+                return ("The harness cannot see this line (cursor, history or paste), so it is held until the "
+                        "operator has been silent for the unknown-line window (300 s by default), or until they "
+                        "submit or clear it; it is then released without any takeover. Call request_compact "
+                        "again after that.")
+            return ("The hold is not a partially typed line (line state "
+                    f"{why.get('line_state')!r}); it clears on its own when the reason above clears. Call "
+                    "request_compact again shortly.")
+        if blocked == BLOCK_TEXT_NOT_EXACT:
+            cause = why.get("line_inexact_cause")
+            return (f"The {mins}-minute save-and-restore takeover does not apply to this line (text-not-exact"
+                    + (f": {cause}" if cause else "") + "): the harness cannot reproduce its text exactly, so "
+                    f"waiting will not release it. {submit}, however long they are away. Say in your console "
+                    "that a compact is waiting on their unsent line; the system auto-compact remains the "
+                    "fallback.")
+        if blocked == BLOCK_NO_SESSION_DIR:
+            return (f"This session has no session directory to save the operator's text in, so the {mins}-minute "
+                    f"takeover is not available here and waiting will not release it. {submit}. Say in your "
+                    "console that a compact is waiting on their unsent line.")
+        if blocked == BLOCK_NO_CONTROL:
+            return (f"This session has no control of the operator's line, so the {mins}-minute takeover is not "
+                    f"available here. {submit} (a line the harness cannot see is also released after the "
+                    "operator-silence window). Call request_compact again after that.")
+        if blocked == BLOCK_IDLE_UNKNOWN:
+            return ("The harness has no time for the operator's last keystroke, so the "
+                    f"{mins}-minute idle clock has not started. {submit}, or once they type again and then stay "
+                    f"idle {mins} minutes, after which the save-and-restore takeover applies.")
+        # BLOCK_UNREADABLE (and any value not listed): say only what is known
+        return (f"The harness could not read the operator's line ({why.get('line_read_error') or 'unknown error'}), "
+                f"so it cannot tell whether the {mins}-minute takeover applies. Call request_compact again "
+                f"later; if this repeats, {submit[0].lower() + submit[1:]}.")
+
+    # -- clear the operator's line and go ahead ------------------------------------------------------
+
+    def _cleared_path(self) -> str:
+        return os.path.join(str(self._session_dir), _lc.CLEARED_FILENAME)
+
+    @staticmethod
+    def _unsaved_refusal_text(command: str, path: str, err: str) -> str:
+        lost = ("this session ends with the /exit" if command == _lc.COMMAND_EXIT else "this session ends before it is saved")
+        return (f"Text the operator typed earlier could NOT be saved to {path!r} yet ({err}): it is held only in memory and would be "
+                f"lost if {lost}. NOTHING was cleared or typed. Retry once the file can be written. The operator-approval override "
+                "does not lift this. The operator's own /exit or /compact typed at the terminal is not gated by it, "
+                "and he can fix the file; tell him.")
+
+    def _notify_refusal_once(self, path: str) -> None:
+        """P2-1: when the agent is first refused for unsaved text, per failing streak, show the OPERATOR one terminal line (he is the
+        only one who can fix the file; the agent may not tell him). Never raises."""
+        if self._refusal_notified:
+            return
+        self._refusal_notified = True
+        self._feedback("The agent cannot compact or exit until %s can be written (text you typed earlier is held in memory only). "
+                       "Your own /exit and /compact still work." % path)
+
+    def _unsaved_decision(self, command: str) -> Optional[_lc.ClearDecision]:
+        """F2: before an engaged ``command`` proceeds on ANY line state (an empty-looking prompt included, where no save happens
+        and the process may end), text of his that an earlier clear could not save is flushed to the file; if it still cannot be
+        saved the command is refused. ``None`` when nothing is pending or it was saved now. Never raises."""
+        if not self._unsaved_window:
             return None
         try:
-            if ctl.line_state() != "partial":
+            path = self._cleared_path()
+            err = self.flush_unsaved()
+            if err is None:
                 return None
+            self._safe_record("operator-line-clear-refused", source="self-verb", command=command,
+                              reason=REASON_LINE_SAVE_FAILED, rule=RULE_X121, error=err,
+                              detail="text typed earlier is still unsaved; nothing was cleared or typed")
+            self._notify_refusal_once(path)
+            return _lc.ClearDecision("refuse", reason=REASON_LINE_SAVE_FAILED, message=self._unsaved_refusal_text(command, path, err))
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return _lc.ClearDecision("refuse", reason=REASON_LINE_SAVE_FAILED,
+                                     message=f"Text the operator typed earlier is unsaved and could not be checked ({type(exc).__name__}): NOTHING was cleared or typed.")
+
+    def clear_decision(self, command: str) -> _lc.ClearDecision:
+        """Decide, WITHOUT saving or clearing anything new (it may retry text of his that an earlier clear could not save: F2), what the agent's own ``command`` (``compact`` or ``exit``) does
+        over the operator's line (spec rule-order). ``off``: the flag is OFF. ``refuse``: a box or dialog is up (or the
+        reader failed), or there is nowhere to save: nothing may be typed, cleared or saved. ``empty``: the line is empty,
+        proceed exactly as before. ``clear``: a :class:`~gnomon.harness.line_clear.ClearPlan` (the line is partial or
+        unknown; saved by :meth:`persist_clear` next, only then cleared). The box question comes BEFORE the line is looked
+        at: keys pressed into a box are counted as typed text, so the line cannot tell a box from text. Never raises."""
+        if not _lc.enabled():
+            return _lc.ClearDecision("off")
+        # F2: with no dialog reader the box question cannot be asked, and "no reader" must not read as "no box": the command
+        # is not engaged and behaves as today (the compact is refused line-busy, the /exit is line-held).
+        if self.modal_check is None:
+            return _lc.ClearDecision("off")
+        try:
+            if self.modal_present is not None and not self.modal_present():
+                return _lc.ClearDecision("off")
+        except Exception:  # noqa: BLE001 - cannot tell whether a reader exists: not engaged
+            return _lc.ClearDecision("off")
+        dialog = self._dialog_open()
+        if dialog is not None:
+            msg = (f"A permission or question box is open ({dialog}), or the harness cannot tell whether one is. NOTHING was "
+                   "typed, cleared or saved: clearing the line sends Esc, which answers a box. Answer the box first, then "
+                   "call again. The operator-approval override does not lift this.")
+            self._safe_record("operator-line-clear-refused", source="self-verb", command=command, reason=REASON_DIALOG_OPEN,
+                              dialog=dialog, rule=RULE_X121, detail="a box is up: nothing typed, cleared or saved")
+            return _lc.ClearDecision("refuse", reason=REASON_DIALOG_OPEN, message=msg)
+        pending = self._unsaved_decision(command)       # F2: before ANY line state, the empty-looking prompt included
+        if pending is not None:
+            return pending
+        ctl = self._line_control
+        if ctl is None:
+            return _lc.ClearDecision("empty")
+        state, text, exact, cause, truncated, idle = self._read_line(ctl)
+        if state == "empty":
+            return _lc.ClearDecision("empty")
+        if not self._session_dir:
+            msg = ("The operator has text on the line but this session has no session directory to save it in, so NOTHING was "
+                   "cleared or typed. The harness does not clear a line it has not saved.")
+            self._safe_record("operator-line-clear-refused", source="self-verb", command=command,
+                              reason=REASON_LINE_SAVE_FAILED, rule=RULE_X121, detail="no session directory to save in")
+            return _lc.ClearDecision("refuse", reason=REASON_LINE_SAVE_FAILED, message=msg)
+        return _lc.ClearDecision("clear", plan=_lc.ClearPlan(
+            command=command, text=text, exact=exact, cause=None if exact else cause, line_state=state,
+            idle_seconds=None if idle is None else round(idle, 1), truncated=truncated))
+
+    @staticmethod
+    def _read_line(ctl: Any) -> Tuple[str, str, bool, Optional[str], bool, Optional[float]]:
+        """``(state, text, exact, cause, truncated, idle)`` of the operator's line as the tap knows it NOW. Never raises: a line
+        that cannot be read is state ``unreadable`` with the error class as its cause. ``text`` is the exact line when the tap
+        knows it, else its best-effort fragment."""
+        read_error: Optional[str] = None
+        try:
+            state = ctl.line_state()
+        except Exception as exc:  # noqa: BLE001 - an unreadable line is a non-empty line, saved best-effort
+            state, read_error = "unreadable", type(exc).__name__
+        if state == "empty":
+            return state, "", False, None, False, None
+        idle: Optional[float] = None
+        try:
             idle = _finite(ctl.idle_seconds())
-            if idle is None or idle < self.takeover_idle_seconds:
-                return None
-            text = ctl.unsent_text()
-        except Exception:  # noqa: BLE001 - an unreadable line is a held line
+        except Exception:  # noqa: BLE001
+            idle = None
+        text, exact, cause, truncated = "", False, None, False
+        if read_error is not None:
+            cause = f"line-read-error:{read_error}"
+        else:
+            try:
+                got = ctl.unsent_text()
+                if isinstance(got, str) and got:
+                    text, exact = got, True
+                else:
+                    frag = ctl.unsent_fragment() if hasattr(ctl, "unsent_fragment") else ""
+                    text = frag if isinstance(frag, str) else ""
+                    c = getattr(ctl, "inexact_cause", None)
+                    cause = (c() if callable(c) else None) or f"line-state:{state}"
+                    ft = getattr(ctl, "fragment_truncated", None)
+                    truncated = bool(ft()) if callable(ft) else False
+            except Exception as exc:  # noqa: BLE001 - save what could be read; the record says it was not exact
+                cause = f"line-read-error:{type(exc).__name__}"
+        return state, text, exact, cause, truncated, idle
+
+    def persist_clear(self, plan: _lc.ClearPlan) -> Optional[str]:
+        """Append the operator's text to ``operator-line-cleared.jsonl`` and fsync it, BEFORE the first clearing byte is
+        written. Returns ``None`` on success (``plan.path`` / ``entry_id`` set), else the failure to tell the agent: then
+        nothing may be cleared or typed. The file is never rewritten, and nothing in it is ever restored."""
+        path = self._cleared_path()
+        # P3-2: text of his that an earlier clear could not save goes into the file BEFORE this one; if it still cannot be
+        # saved, nothing new is cleared (this also keeps the pending list at one entry).
+        if self._unsaved_window:
+            ferr = self.flush_unsaved()
+            if ferr is not None:
+                self._safe_record("operator-line-clear-refused", source="self-verb", command=plan.command,
+                                  reason=REASON_LINE_SAVE_FAILED, rule=RULE_X121, error=ferr,
+                                  detail="text typed earlier is still unsaved; nothing was cleared or typed")
+                self._notify_refusal_once(path)
+                return self._unsaved_refusal_text(plan.command, path, ferr)
+        d = self._dropped_save
+        if (d is not None and d["text"] == plan.text and d["exact"] == plan.exact and d["path"] == path
+                and d.get("command") == plan.command
+                and _lc.entry_is_saved(path, d["entry_id"], plan.text, plan.command)):
+            # a retry after a DROPPED call (\pause, a deferring hook) with the same text AND the same command: it is already
+            # durable in the file, appended by that call. Memory is not trusted (P2-1): the entry must still be IN the file
+            # (the operator may have moved or emptied it), else it is saved again below. A different command saves its own
+            # entry (P3-1), so every entry names the command that used it. Nothing is cleared until it is committed.
+            plan.path, plan.entry_id, plan.saved_ts = d["path"], d["entry_id"], d["saved_ts"]
             return None
-        if not isinstance(text, str) or not text:
-            return None
-        return text
+        ts = self._clock()
+        entry_id = _lc.new_entry_id(ts)
+        entry = {"id": entry_id, "ts": ts, "command": plan.command, "text": plan.text, "exact": plan.exact,
+                 "cause": plan.cause, "line_state": plan.line_state, "operator_idle_seconds": plan.idle_seconds,
+                 "truncated": plan.truncated, "session": os.path.basename(os.path.normpath(str(self._session_dir)))}
+        try:
+            _lc.append_entry(path, entry)
+        except OSError as exc:
+            self._safe_record("operator-line-clear-refused", source="self-verb", command=plan.command,
+                              reason=REASON_LINE_SAVE_FAILED, rule=RULE_X121, error=f"{type(exc).__name__}: {exc}",
+                              detail="the operator's text could not be saved; nothing was cleared or typed")
+            return (f"The operator has unsent text on the line but it could not be saved to {path!r} ({exc}), so NOTHING was "
+                    "cleared or typed. Retry once the operator's line is empty.")
+        plan.path, plan.entry_id, plan.saved_ts = path, entry_id, ts
+        self._dropped_save = None
+        return None
+
+    def _persist_clear(self, v: GateVerdict, plan: _lc.ClearPlan, directive_path: str) -> bool:
+        """The compact path's save: on failure the verdict becomes a refusal naming the failure (the D3 pattern)."""
+        err = self.persist_clear(plan)
+        if err is not None:
+            v.allowed = False
+            v.reasons = [REASON_LINE_SAVE_FAILED]
+            v.messages = [err]
+            v.overridden = []
+            self._log_refusal(v, "")
+            return False
+        v.line_clear = plan
+        return True
+
+    def _log_cleared(self, kind: str, plan: _lc.ClearPlan, **extra: Any) -> None:
+        """One injection_log record. It carries COUNTS and codes only, never any of the operator's text, not even a preview (F10):
+        the text lives in ``operator-line-cleared.jsonl`` (mode 0600, the operator's own file), so something typed that should not
+        have been cannot reach a wider log."""
+        fields: Dict[str, Any] = {"source": "self-verb", "command": plan.command, "text_len": len(plan.text),
+                                  "exact": plan.exact, "cause": plan.cause, "truncated": plan.truncated,
+                                  "saved_path": plan.path, "line_state": plan.line_state,
+                                  "operator_idle_seconds": plan.idle_seconds, "entry_id": plan.entry_id,
+                                  "rule": RULE_X121}
+        fields.update(extra)
+        self._safe_record(kind, **fields)
+
+    def commit_clear(self, plan: _lc.ClearPlan) -> Dict[str, Any]:
+        """The actuator wrote the command with the ESC ESC clear: save whatever the operator typed between the save and now (F3),
+        empty the tap's view of the line, record ``operator-line-cleared`` and tell the operator in the terminal. Returns the dict
+        the agent's result carries."""
+        window_chars, window_id = 0, None
+        self._dropped_save = None
+        try:
+            if self._line_control is not None:
+                window_chars, window_id = self._save_typed_since(plan)
+        except Exception as exc:  # noqa: BLE001
+            # P3: text he typed after the save could not be saved. The tap's view is NOT emptied (it still holds that text), and
+            # the agent's result is a failure, never an ok with his text gone.
+            err = (f"the command WAS sent, but text typed on the operator's line after his earlier text was saved could NOT be "
+                   f"saved to {plan.path!r} ({type(exc).__name__}: {exc}); the part saved before is in that file")
+            self._safe_record("operator-line-clear-failed", source="self-verb", command=plan.command, loud=True,
+                              path=plan.path, error=f"{type(exc).__name__}: {exc}", rule=RULE_X121, kept_in_tap=True, command_sent=True,
+                              detail="text typed between the save and the clear could not be saved; the tap's view is not emptied")
+            self._feedback("Your text typed just before the agent's %s could NOT be saved (%s); the first part is in %s"
+                           % (plan.command, type(exc).__name__, plan.path))
+            return {"save_failed": True, "error": err, "saved_path": plan.path,
+                    "kept_for_retry": any(e.get("typed_after_save_of") == plan.entry_id for e in self._unsaved_window)}
+        try:
+            if self._line_control is not None:
+                self._line_control.clear_unsent()
+        except Exception as exc:  # noqa: BLE001
+            self._safe_record("operator-line-clear-failed", source="self-verb", command=plan.command, loud=True,
+                              path=plan.path, error=f"{type(exc).__name__}: {exc}", rule=RULE_X121,
+                              detail="the tap's view of the line could not be emptied; the text IS saved in the file")
+        self._log_cleared("operator-line-cleared", plan, typed_after_save_chars=window_chars, typed_after_save_entry_id=window_id)
+        how = "exactly" if plan.exact else f"as far as the harness knew it ({plan.cause}); the rest is lost"
+        self._feedback("Your unsent text (%d chars) was cleared by the agent's %s and saved %s in %s"
+                       % (len(plan.text), plan.command, how, plan.path))
+        out = {"chars": len(plan.text), "exact": plan.exact, "cause": plan.cause, "truncated": plan.truncated,
+               "saved_path": plan.path}
+        if window_chars:
+            out["typed_after_save_chars"] = window_chars
+        return out
+
+    def _save_typed_since(self, plan: _lc.ClearPlan) -> Tuple[int, Optional[str]]:
+        """F3: the operator may type in the window between the save and the clear (a command hook can hold the write for seconds).
+        Whatever the tap holds now that the saved entry does not is appended as a SECOND entry, before the tap's view is emptied.
+        If the line changed in some other way (backspace, a different line) the whole present text is saved."""
+        ctl = self._line_control
+        state, text, exact, cause, truncated, idle = self._read_line(ctl)
+        if state == "empty" or not text or text == plan.text:
+            return 0, None
+        extra = text[len(plan.text):] if text.startswith(plan.text) else text
+        ts = self._clock()
+        entry_id = _lc.new_entry_id(ts)
+        entry = {
+            "id": entry_id, "ts": ts, "command": plan.command, "text": extra, "exact": exact, "cause": None if exact else cause,
+            "line_state": state, "operator_idle_seconds": None if idle is None else round(idle, 1),
+            "truncated": truncated, "typed_after_save_of": plan.entry_id,
+            "session": os.path.basename(os.path.normpath(str(self._session_dir)))}
+        try:
+            _lc.append_entry(self._cleared_path(), entry)
+        except OSError:
+            # P3-2: his text must outlive the tap's view of the line (a later Enter on the empty prompt resets the tap): keep it
+            # here until it is in the file.
+            self._unsaved_window.append(entry)
+            raise
+        return len(extra), entry_id
+
+    def flush_unsaved(self) -> Optional[str]:
+        """P3-2: append, in order, the entries an earlier clear could not save. CALLERS MUST BE THE SINGLE PUMP THREAD: there is no
+        lock, and a second thread (with a slow append) duplicates an entry or raises IndexError on the pop. ``None`` when none is left unsaved, else the
+        error text of the first that still fails (it and any after it stay kept). Never raises. Records COUNTS only, no text."""
+        done = 0
+        while self._unsaved_window:
+            entry = self._unsaved_window[0]
+            try:
+                _lc.append_entry(self._cleared_path(), entry)
+            except Exception as exc:  # noqa: BLE001 - OSError is the expected one; nothing here may raise into a ticker
+                err = f"{type(exc).__name__}: {exc}"
+                if not self._late_save_failing:
+                    self._late_save_failing = True
+                    self._safe_record("operator-line-late-save-failed", source="self-verb", loud=True,
+                                      command=entry.get("command"), entry_id=entry.get("id"),
+                                      text_len=len(entry.get("text") or ""), error=err, rule=RULE_X121,
+                                      detail="text typed before a clear could not be saved on a retry; it is kept in memory and "
+                                             "retried (this record is written once until a retry succeeds)")
+                return err
+            self._late_save_failing = False
+            self._refusal_notified = False
+            self._unsaved_window.pop(0)
+            done += 1
+            self._safe_record("operator-line-late-save", source="self-verb", command=entry.get("command"),
+                              entry_id=entry.get("id"), text_len=len(entry.get("text") or ""), rule=RULE_X121,
+                              typed_after_save_of=entry.get("typed_after_save_of"),
+                              detail="text typed before a clear that could not be saved then is now in the file")
+        if done:
+            self._feedback("Your text that could not be saved earlier is now saved in %s" % self._cleared_path())
+        return None
+
+    def cancel_clear(self, plan: _lc.ClearPlan, why: str) -> None:
+        """The command was NOT written after the text was saved (a hook denied or deferred it): nothing was cleared by
+        the harness. The saved copy stays in the file; this record says it was not cleared."""
+        if plan.path:
+            self._dropped_save = {"text": plan.text, "exact": plan.exact, "path": plan.path, "entry_id": plan.entry_id,
+                                  "saved_ts": plan.saved_ts, "command": plan.command}
+        self._log_cleared("operator-line-clear-not-written", plan, reason=why,
+                          detail="the command was not written; the operator's line was left alone; the saved copy stays in the file")
 
     def _saved_line_path(self) -> str:
         return os.path.join(str(self._session_dir), SAVED_LINE_FILENAME)
@@ -854,6 +1302,8 @@ class CompactGate:
     def tick_restore(self) -> None:
         """Pump ticker: a restore deferred for an open dialog is retried once the dialog is closed AND the
         operator's line is empty (silent until then; ``on_post_compact`` records the outcome)."""
+        if self._unsaved_window:
+            self.flush_unsaved()          # P3-2: never raises; empty (a no-op) unless a window save failed
         if not self._restore_waits_for_dialog or self._dialog_open() is not None:
             return
         ctl = self._line_control
@@ -1068,24 +1518,46 @@ class CompactGate:
         # restored) — decided here, executed by the actuator.
         held = self._line_hold_reason()
         takeover: Optional[str] = None
+        clear_plan: Optional[_lc.ClearPlan] = None
         if held is not None:
-            takeover = self._takeover_plan()
-            if takeover is None:
+            takeover, why = self._takeover_decision()
+        # (flag OFF = this block does nothing and the code below is as before): the D3 takeover goes first for the
+        # line it can take; otherwise the box question is asked FIRST (before the line), then the line is saved, cleared and
+        # the compact goes ahead. Decided here, persisted below with the D3 save, executed by the actuator.
+        if takeover is not None and _lc.enabled():
+            dec = self._unsaved_decision(_lc.COMMAND_COMPACT) if self.modal_check is not None else None
+            if dec is not None:
+                v.allowed = False
+                v.reasons = blocking + [dec.reason or REASON_LINE_SAVE_FAILED]
+                v.messages = msgs + [dec.message or ""]
+                self._log_refusal(v, directive_path)
+                return v
+        if takeover is None and _lc.enabled():
+            dec = self.clear_decision(_lc.COMMAND_COMPACT)
+            if dec.kind == "refuse":
+                v.allowed = False
+                v.reasons = blocking + [dec.reason or REASON_DIALOG_OPEN]
+                v.messages = msgs + [dec.message or ""]
+                self._log_refusal(v, directive_path)
+                return v
+            clear_plan = dec.plan
+        if held is not None:
+            if takeover is None and clear_plan is None:
                 v.allowed = False
                 v.reasons = blocking + [REASON_LINE_HELD]
-                v.messages = msgs + [
-                    f"The operator's line is not empty ({held}): a /compact typed now would merge "
-                    "into their unsent text and be submitted as an ordinary message (live "
-                    "2026-09-29), and the ESC ESC would destroy it. NOTHING was typed. Wait until "
-                    "the operator's line is empty (they submit or clear it) or they have been idle "
-                    f"{self.takeover_idle_seconds / 60:g} minutes (then the harness saves their text, "
-                    "compacts and restores it), then call request_compact again. ch_approved does "
-                    "not override this."]
+                v.line_hold = why
+                head = (f"The operator's line is not empty ({held}): a /compact typed now would merge "
+                        "into their unsent text and be submitted as an ordinary message (live "
+                        "2026-09-29), and the ESC ESC would destroy it. NOTHING was typed. ")
+                tail = self._line_busy_tail(why)
+                v.messages = msgs + [head + tail + " ch_approved does not override this."]
                 self._log_refusal(v, directive_path)
                 return v
 
         if not blocking:
             if takeover is not None and not self._persist_takeover(v, takeover):
+                return v
+            if clear_plan is not None and not self._persist_clear(v, clear_plan, directive_path):
                 return v
             if ch_approved:
                 v.approval_note = note
@@ -1100,6 +1572,8 @@ class CompactGate:
 
         if ch_approved:
             if takeover is not None and not self._persist_takeover(v, takeover):
+                return v
+            if clear_plan is not None and not self._persist_clear(v, clear_plan, directive_path):
                 return v
             v.overridden = blocking
             v.approval_note = note
@@ -1126,7 +1600,8 @@ class CompactGate:
                          confirm_window_seconds=(self.confirm_window
                                                  if REASON_CONFIRM in v.reasons else None),
                          first_call_ts=v.first_call_ts,
-                         first_call_percentage=v.first_call_percentage)
+                         first_call_percentage=v.first_call_percentage,
+                         **(v.line_hold or {}))
         except Exception:  # noqa: BLE001 - logging must never turn a refusal into a crash
             pass
 

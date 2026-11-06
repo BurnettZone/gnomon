@@ -107,7 +107,9 @@ def test_strict_fields_kind_and_trigger_shape(tmp_path):
     sch, *_ = make(tmp_path)
     assert propose_inject(sch, bogus=1)["field"] == "bogus"
     assert propose_inject(sch, action={"type": "inject", "text": "x", "extra": 1})["field"] == "action.extra"
-    assert propose_inject(sch, kind="backup")["field"] == "kind"
+    assert propose_inject(sch, kind="script")["field"] == "kind"
+    assert propose_inject(sch, kind="backup")["field"] == "action"      # a backup job takes no inject action (GM-BKP-G-SCRIPT)
+    assert propose_inject(sch, pair="docs")["field"] == "pair"          # and an inject takes no pair
     assert propose_inject(sch, job_id="Bad Id")["field"] == "job_id"
     assert propose_inject(sch, trigger={"once_at": "2026-10-10T12:05:00Z", "every_minutes": 30})["field"] == "trigger"
     assert propose_inject(sch, trigger={"once_at": "2026-10-10T12:05:00"})["field"] == "trigger.once_at"   # naive time

@@ -30,17 +30,19 @@ silent degrade to stale local data).
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .live import LiveDaemonStatus, default_corpus_id, default_domain_suffix
 from .persist import (
     corpus_header,
     DecisionWriter,
+    DsdAnswerDiffers,
     DsdMintRefused,
     DsdNode,
     DsdRollbackIncomplete,
@@ -48,6 +50,8 @@ from .persist import (
     corpus_lock,
     root_node_id,
 )
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -159,6 +163,25 @@ class TypedLtsDecisionWriter:
 
     # -- the write --------------------------------------------------------------
 
+    def saved_answers(self, dsd_id: str) -> Optional[Dict[str, Tuple[str, str]]]:
+        """What the per-DSD shard already holds for this DSD: ``{decision id: (chosen, comment)}`` read with the
+        real parser, or None when the root or a decision node is not there."""
+        shard = self.shard_path(dsd_id)
+        root = root_node_id(dsd_id)
+        props = _node_props(shard, root) if os.path.exists(shard) else None
+        if props is None:
+            return None
+        out: Dict[str, Tuple[str, str]] = {}
+        for dec in (d.strip() for d in props.get("answered-decisions", "").split(",")):
+            if not dec or dec == "(none)":
+                continue
+            p = _node_props(shard, f"{root}-{dec}")
+            if p is None:
+                return None
+            comment = p.get("comment", "")
+            out[dec] = (p.get("chosen", ""), "" if comment == "(none)" else comment)
+        return out
+
     def mint(self, nodes: List[DsdNode]) -> str:
         """All-or-nothing (X20). Every node is first written to a scratch COPY of
         the corpus through the same typed gate; only if every node parses does the
@@ -232,7 +255,24 @@ class TypedLtsDecisionWriter:
                                  _own_insert(expected, after, node.node_id)))
                     expected = after
         except BaseException as exc:
-            self._rollback(path, dsd_id, snapshot, expected, mine, seeded, exc)
+            try:
+                self._rollback(path, dsd_id, snapshot, expected, mine, seeded, exc)
+            except Exception as rb:
+                if not isinstance(exc, Exception):
+                    # An interrupt (KeyboardInterrupt, SystemExit) must keep propagating whatever the rollback
+                    # did; the rollback's own failure is logged, never raised in its place.
+                    _log.error("DSD %s: rollback failed after %s: %s: %s", dsd_id, type(exc).__name__,
+                               type(rb).__name__, str(rb)[:200])
+                    raise exc from rb
+                # A rollback that fails must not change the SHAPE of the failure: report it as a
+                # partial save (a DsdMintRefused -> ok:false, record pending), never a raw OSError.
+                if isinstance(rb, DsdMintRefused):
+                    raise
+                raise DsdRollbackIncomplete(
+                    str(getattr(exc, "node_id", "") or (mine[-1][0] if mine else "(first node)")),
+                    f"{type(exc).__name__}: {str(getattr(exc, 'reason', exc))[:300]}",
+                    [n for n, _ in mine],
+                    why=f"the rollback itself failed ({type(rb).__name__}: {str(rb)[:200]})") from rb
             raise
         return written
 
@@ -270,16 +310,41 @@ class TypedLtsDecisionWriter:
 
     def _write_one(self, add_node, path: str, node: DsdNode) -> bool:
         """Write one node via the typed gate. True = written, False = already
-        present (idempotent re-save). Raises DsdMintRefused on a gate refusal."""
+        present (idempotent re-save). Raises DsdMintRefused on a gate refusal, and
+        DsdAnswerDiffers when the node is present with a DIFFERENT answer.
+
+        "Already present" is decided by STRUCTURE, never by loose words. The gate's
+        duplicate-id refusal (``EditRefused`` from ``add_node`` without ``create``) carries
+        ``evidence.refusal == "duplicate_node_id"`` (the engine's code).
+        So the test is: (a) the receipt is a refusal carrying exactly that code, and (b) the PARSER
+        (fence-aware) finds this node in the file, and (c) the answer is unchanged
+        (a changed ``chosen``/``comment``/root set raises :class:`DsdAnswerDiffers`).
+        A refusal with NO code is not read as a duplicate, whatever its text says (the earlier
+        anchored text test is removed: eight other uncoded refusals exist, and the report carries
+        the file path, so words in the text are not evidence). It, like any other coded refusal
+        (``state-unavailable``, ``named-roots-malformed``, ``registry-not-found`` and any later code),
+        raises :class:`DsdMintRefused`."""
         receipt = add_node(path, node.node_id, node.title,
                            dict(node.properties), level=self._level)
         if receipt.get("written"):
             return True
-        reason = str(receipt.get("reason", "")) + str(receipt.get("report", ""))
-        if "already" in reason.lower() or "exists" in reason.lower():
-            return False
+        reason = receipt.get("reason")
+        reason = reason if isinstance(reason, str) else ""
+        evidence = receipt.get("evidence")
+        code = evidence.get("refusal") if isinstance(evidence, dict) else None
+        # Duplicate only by the engine's code (tied to this node by the parser check below).
+        # No code, or any other code, is a refusal.
+        if code == "duplicate_node_id":
+            have = _node_props(path, node.node_id)
+            if have is not None:
+                differs = [k for k in _ANSWER_KEYS
+                           if k in node.properties
+                           and str(node.properties[k]).strip() != str(have.get(k, "")).strip()]
+                if differs:
+                    raise DsdAnswerDiffers(node.node_id, differs)
+                return False
         raise DsdMintRefused(
-            node.node_id, str(receipt.get("reason", "") or reason)[:400])
+            node.node_id, (reason or str(receipt.get("report", "")))[:400])
 
     def _ensure_corpus_seed(self, path: str, dsd_id: str) -> bool:
         """Create the shard with its header if it is missing; True iff created."""
@@ -289,6 +354,21 @@ class TypedLtsDecisionWriter:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(_shard_header(dsd_id))
         return True
+
+
+#: the answer content a re-save must not silently change (chosen option, comment; the root's answered set)
+_ANSWER_KEYS = ("chosen", "comment", "answered-decisions", "answered-count")
+
+
+def _node_props(path: str, node_id: str) -> Optional[Dict[str, str]]:
+    """The properties the real parser reads for ``node_id`` in ``path``; None when it is not a node there."""
+    from factlattice.parser import parse_text
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    for n in parse_text(text, path).nodes:
+        if n.id == node_id:
+            return dict(n.properties)
+    return None
 
 
 _SHARD_STEM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")

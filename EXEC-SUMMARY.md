@@ -75,7 +75,7 @@ plainly: this repository contains no mechanism that checks whether an agent's re
 is narrower. It records what the harness itself types into sessions, and it guards shell commands and file
 edits. Text the harness types (a notice, a reminder, a relayed message) is meant to pass through one write
 site and be recorded with its source (`README.md`, "What it is"; `docs/design-principles.lts:164-175`; the
-record is `ProvenanceLog` in `gnomon/harness/hooks.py:584`). The principles state their own exceptions:
+record is `ProvenanceLog` in `gnomon/harness/hooks.py:589`). The principles state their own exceptions:
 the pilot's own keystrokes, and one start-up prompt handler, are not gated; and when the record cannot be
 written, harness-initiated text is not typed, but other injections still go ahead with a counter and a
 warning (`docs/design-principles.lts:171` for the exemptions and `docs/design-principles.lts:350` for the record-fault path; `FOR-LLMS.md`, `GNE-HARNESS`). This summary repeats those
@@ -111,10 +111,10 @@ functions (`tests/test_compact_ignored_readers.py:22` imports `last_compaction`;
 macro expansion or of the memory write from here. The project's other tests are not part of this export
 (`README.md`, "Differences from the internal build").
 
-**Specified but off by default.** New behaviour ships behind a flag. Of the 66 registered flags, 15 are
-on by default (`README.md` line 47; the registry is `gnomon/flags.py`), which is consistent with "new behaviour defaults to off" because 2 of the 15 are security flags, on from the start (`gnomon/flags.py:54-58`), and the other 13 are behaviour flags the README says were switched on after review (no public file gives a per-flag reason). The two security flags and the setting `guard_fail_closed` can be switched off from the Config tab only after a passed human-presence check, and the server shows a warning while one is off (`gnomon/flags.py:54-63`; `gnomon/config.py:507-545`; `web/backend/server.py:2847-2856`, `web/backend/server.py:2953-3027`). That check is not the only route: editing the machine config file by hand switches them off with no check, because loading that file has no integrity check. The deny guard is meant to refuse an agent's write to that file, but it is a filter for accidents with known misses, not a security boundary. Binding each hub caller to the
-session that launched it is specified and off (`hub_caller_binding`, `gnomon/flags.py:147`), as are
-several self-verbs, including agent mail (`gnomon/flags.py:158`) and the restart verb (`gnomon/flags.py:170`).
+**Specified but off by default.** New behaviour ships behind a flag. Of the 72 registered flags, 21 are
+on by default (`README.md` line 47; the registry is `gnomon/flags.py`), which is consistent with "new behaviour defaults to off" because 2 of the 21 are security flags, on from the start (`gnomon/flags.py:54-62`), and the other 19 are behaviour flags the README says were switched on after review (no public file gives a per-flag reason). The two security flags and the setting `guard_fail_closed` can be switched off from the Config tab only after a passed human-presence check, and the server shows a warning while one is off (`gnomon/flags.py:54-67`; `gnomon/config.py:507-562`; `web/backend/server.py:3010-3019`, `web/backend/server.py:3117-3228`). That check is not the only route: editing the machine config file by hand switches them off with no check, because loading that file has no integrity check. The deny guard is meant to refuse an agent's write to that file, but it is a filter for accidents with known misses, not a security boundary. Binding each hub caller to the
+session that launched it is specified and off (`hub_caller_binding`, `gnomon/flags.py:163`), as are
+several self-verbs, including agent mail (`gnomon/flags.py:174`) and the restart verb (`gnomon/flags.py:186`).
 The design principles list them as "specified but not on by default"
 (`docs/design-principles.lts`, header `status`).
 
@@ -138,8 +138,8 @@ Their own words: "The results below are expected, not measured ... no study has 
 - **Not a security boundary.** Gnomon assumes cooperative agents that run as your own user. Its guard
   catches accidents and honest mistakes; a hostile program running as you, or an agent determined to go
   around Gnomon, is outside what it can stop (`README.md`, "Security"; `SECURITY.md`; the threat model in
-  `docs/design-principles.lts`). Its services listen on the local machine only, which keeps them off the
-  network but does not protect them from other programs on the same machine.
+  `docs/design-principles.lts`). By default its services listen on the local machine only, which keeps them off the
+  network but does not protect them from other programs on the same machine. The optional local-network setting (`README.md`, Quickstart step 4) puts the whole dashboard on one network address with no sign-in, and the routes that change state accept a request without an Origin header there, so any device on that network that sends an accepted Host can use them (`gnomon/netseam.py:120-129`).
 - **A dashboard restart cuts running sessions off from the hub.** The hub takes a new port each time the
   dashboard starts, so running sessions lose their hub tools until relaunched. A fix (a fixed hub port)
   is stated as coming in the next update (`README.md`, "Known limits").

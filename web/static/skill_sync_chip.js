@@ -9,7 +9,7 @@
  *   app.js row:  const kc = window.GmSkillSyncChip ? GmSkillSyncChip.skillSyncChip(s.skill_sync) : null;
  *                if (kc) row.appendChild(noticeChipEl(kc));
  *
- * UMD: window.GmSkillSyncChip in the browser, module.exports under node (tests/test_x49_sync_my_skills.py).
+ * UMD: window.GmSkillSyncChip in the browser, module.exports under node ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

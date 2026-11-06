@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 #: ALLOW-LIST (F7): the ONLY workspace-package modules a safety module may reach by import. Everything else in the package
 #: reads or writes WORKSPACE CONFIG (or the converter) and is forbidden to a safety path (I6). A new module is therefore
-#: forbidden to safety code until it is deliberately added HERE, and ``tests/test_x13s2_safety_paths.py`` fails until every
+#: forbidden to safety code until it is deliberately added HERE, and ``(test not in this release)`` fails until every
 #: ``workspace/*.py`` is classified in exactly one of the two sets below.
 SAFE_WORKSPACE_MODULES = frozenset({"bundle", "events", "machine", "settings_resolve", "settings_registry", "scopebase", "safety"})
 #: the modules that ARE safety code (their import closure is checked against the allow-list)

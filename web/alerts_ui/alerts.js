@@ -5,7 +5,7 @@
  * alerts is on (the server injects this script and alerts.css into "/"; flag off = neither exists).
  *
  * PLAIN TEXT ONLY: every alert string is placed with textContent. This file contains no HTML-string sink at
- * all (tests/test_x50_alerts.py greps for the whole list of them). A link is a dashboard TAB id; opening it
+ * all ((test not in this release) greps for the whole list of them). A link is a dashboard TAB id; opening it
  * clicks that tab's own button and dismisses the alert.
  *
  * UMD: window.GmAlerts in the browser (the column starts itself), module.exports under node (the pure helpers
@@ -183,6 +183,11 @@
   async function refresh() {
     try {
       const r = await fetch("/api/alerts", { headers: { Accept: "application/json" } });
+        if (r.status === 404) {   // with alerts OFF the route is a 404 once the last exempt (config-watch) alert is gone: nothing to show, not an error
+        state.alerts = []; state.failures = 0; state.error = ""; state.sig = null;
+        render();
+        return;
+      }
       if (!r.ok) { setError("alert poll failed: HTTP " + r.status); return; }
       const body = await r.json();
       state.csrf = typeof body.csrf === "string" ? body.csrf : state.csrf;
@@ -205,5 +210,5 @@
     else start();
   }
 
-  return { MAX_VISIBLE, severityClass, split, ageText, linkTab, signature };
+  return { MAX_VISIBLE, severityClass, split, ageText, linkTab, signature, _state: state, _refresh: refresh };
 });

@@ -88,13 +88,17 @@ APP_VERB_NAMES = frozenset(t["name"] for t in APP_VERB_TOOLS)
 #: g60c caller scopes for the seven verbs (see the module doc for why all are "any" in this tree).
 CALLER_SCOPES: Dict[str, str] = {name: "any" for name in sorted(APP_VERB_NAMES)}
 
-#: g73-amendment item 7: each legacy alias's target, removal date and owner. [A, builder] The date is the
-#: builder's reading of ruling R13's "removed after one release" (no release date is recorded); the architect
-#: owns it and may move it. tests/test_appshost_verbs.py FAILS once the date has passed.
+#: g73-amendment item 7: each legacy alias's target, removal date and owner. The spec says
+#: the aliases are "removed after one release". No release has happened yet (the public cut is
+#: pending), so the earlier date, 2026-11-02, was a builder's reading of that sentence and not a release date. The
+#: product owner owns the date and moved it to 2027-02-01 on 2026-11-03. A date is not a promise to keep moving: the
+#: aliases are REMOVED AT THE RELEASE, and this date is only the backstop that makes the test fail if the release
+#: has not come. The aliases are on in this tree wherever the apps_tab setting is true.
+#: (test not in this release) FAILS once the date has passed.
 ALIASES: Dict[str, Dict[str, str]] = {
-    "launch_app": {"alias_of": "app_start", "remove_after": "2026-11-02", "owner": "alpha-architect"},
-    "terminate_app": {"alias_of": "app_stop", "remove_after": "2026-11-02", "owner": "alpha-architect"},
-    "list_running_apps": {"alias_of": "app_list", "remove_after": "2026-11-02", "owner": "alpha-architect"},
+    "launch_app": {"alias_of": "app_start", "remove_after": "2027-02-01", "owner": "product-owner"},
+    "terminate_app": {"alias_of": "app_stop", "remove_after": "2027-02-01", "owner": "product-owner"},
+    "list_running_apps": {"alias_of": "app_list", "remove_after": "2027-02-01", "owner": "product-owner"},
 }
 
 #: operator-only operations that are NOT verbs (asserted absent from every tool list by a test)

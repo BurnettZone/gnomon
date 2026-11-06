@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -832,8 +833,18 @@ class ContextMonitor:
             self._valve_nudge_due = True
         else:
             self._last_activity = now
+        elapsed = self._quiescent_elapsed(q, now)
+        extra = {}
+        if not math.isfinite(elapsed):
+            # The wall clock stepped backwards past the entry: ``_quiescent_elapsed`` says ``inf`` on purpose
+            # (the valve must fire), but the log line must stay strict JSON, so the recorded duration comes
+            # from the monotonic clock and the line says the clock stepped.
+            elapsed = now - q["since_mono"]
+            if not math.isfinite(elapsed):
+                elapsed = 0.0
+            extra["clock_step"] = True
         self._q_record("exit", reason=q["reason"], since_ts=q["since_ts"], trigger=trigger,
-                       duration_seconds=round(max(0.0, self._quiescent_elapsed(q, now)), 3))
+                       duration_seconds=round(max(0.0, elapsed), 3), **extra)
         return True
 
     def _quiescent_elapsed(self, q: Dict[str, Any], now: float) -> float:

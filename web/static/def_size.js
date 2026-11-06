@@ -10,7 +10,7 @@
  * approx_tokens is chars/4 — an APPROXIMATION, always labelled "(approx.)".
  *
  * UMD: window.GmDefSize in the browser, module.exports under node
- * (tests/test_web_agent_def_size.py).
+ * ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

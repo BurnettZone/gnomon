@@ -56,7 +56,7 @@ NEUTRAL_DEPLOY_ROOT = "~/gnomon-deploy"
 #: The three FOLDER keys (round-2 ruling 2026-10-25, D55 split; checklist g127: a closed list read in several places lives in ONE place).
 #: Each names the folder where that kind of data lives. Unset, it is ``<data_root>/<neutral name>`` (a new install changes nothing);
 #: a machine whose existing folders carry another name sets the key in roots.toml. No module outside this one joins these folder
-#: names onto a root (``tests/test_x13s3_folder_roots.py`` fails if one does).
+#: names onto a root (``(test not in this release)`` fails if one does).
 FOLDER_KEYS = ("sessions_root", "agents_root", "transcript_archive_root")
 NEUTRAL_FOLDERS = {"sessions_root": "sessions", "agents_root": "agents", "transcript_archive_root": "transcript-archive"}
 #: A folder key a roots file does NOT set takes its name from the DEPLOYMENT's layout table, ``<deploy_root>/defaults/folder-names.json``

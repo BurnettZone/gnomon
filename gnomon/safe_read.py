@@ -4,7 +4,7 @@
 descriptor and accepts only a regular file, then reads at most ``max_bytes`` (one byte more = too large). Symlinks are followed (the open
 resolves them) and the target must still be a regular file. Raises ``OSError`` for anything else (not regular, too large, unreadable), so a
 caller's existing ``except OSError`` keeps working. It lives here, outside ``workspace/``, because the workspace package's flag-gate guard
-(tests/test_x13s2_flag_gate.py) treats a bare ``os.open`` as a persisting call.
+((test not in this release)) treats a bare ``os.open`` as a persisting call.
 """
 
 from __future__ import annotations

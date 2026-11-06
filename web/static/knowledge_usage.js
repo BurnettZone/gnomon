@@ -7,7 +7,7 @@
  * cannot observe are labelled UNOBSERVABLE, not unused.
  *
  * buildView() is pure (no DOM) and is tested under node
- * (tests/test_rmx7b_knowledge_panel.py). render() builds DOM with textContent
+ * ((test not in this release)). render() builds DOM with textContent
  * only — no HTML strings.
  *
  * UMD: window.GmKnowledgeUsage in the browser, module.exports under node.

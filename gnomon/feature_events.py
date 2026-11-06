@@ -62,7 +62,25 @@ ENV_SESSION_DIR = "GNOMON_SESSION_DIR"
 #: closed enums (g24(d): a new value changes validation, the indexer
 #: allowlist, the report and the registry in one change)
 SURFACES = ("hook", "self-verb", "operator-command", "hub-mcp-tool", "web-api", "subagent", "skill")
-OUTCOMES = ("ok", "denied", "refused", "error", "noop")
+#: (the command guard's refusal of a recursive delete whose target is built): sub-outcomes of the deny-guard HOOK feature (spec
+#: Q12 is open, so no new feature id and no registry node). ONE vocabulary (checklist proposal g16-2): ``refused-<class>`` (flag ON, refused),
+#: ``would-refuse-<class>`` (flag OFF or read as OFF, the rule matched: what would have been refused), ``allowed-pending-<class>`` (flag ON, only
+#: an undecided form matched), ``rule-fault`` / ``rule-overrun`` (flag OFF, the after-the-verdict evaluation faulted or ran past its bound) and
+#: ``unusable-config-would-refuse-<class>`` (as would-refuse, but the flag read OFF only because the machine config is present but unusable,
+#: as against an OFF that was set or defaulted: the way an OFF the operator did not choose is told apart, recorded where a refusal was missed).
+#: Readers: the owner, by a query on the usage DB's ``feature_events`` table (grouped by outcome), feeding the operator's decision on the
+#: undecided forms. No command text, path or word is ever in an event. A new class is added HERE and in deny_guard's tuples in one change
+#: ((test not in this release) pins that the two agree).
+RM_GUARD_REFUSE_CLASSES = ("variable", "substitution", "xargs", "find-exec")
+RM_GUARD_PENDING_CLASSES = ("wildcard", "home-pwd", "var-guarded", "same-command-assign")
+RM_GUARD_OUTCOMES = (tuple("refused-" + c for c in RM_GUARD_REFUSE_CLASSES)
+                     + tuple("would-refuse-" + c for c in RM_GUARD_REFUSE_CLASSES)
+                     + tuple("unusable-config-would-refuse-" + c for c in RM_GUARD_REFUSE_CLASSES)
+                     + tuple("allowed-pending-" + c for c in RM_GUARD_PENDING_CLASSES)
+                     + ("rule-fault", "rule-overrun"))
+#: the one feature id these outcomes are valid for (the deny-guard hook feature, ``HOOK_POINTS["claude:PreToolUse"]``)
+RM_GUARD_FEATURE_ID = "deny-guard"
+OUTCOMES = ("ok", "denied", "refused", "error", "noop") + RM_GUARD_OUTCOMES
 #: the closed process-KIND set (g24(a)); one daily JSONL per kind
 KINDS = ("hooks", "harness", "web", "cli")
 #: a process that never declares its kind is a command-line tool
@@ -101,7 +119,7 @@ VIEWER_ACTOR = "ch"
 # ``claude:<hook event name>`` (the key the launcher writes into the session's Claude Code
 # settings); internal harness hook registries use their own point names
 # (``harness.hooks.POINTS``). A NEW hook point is added here in the same change (g39), and the
-# pre-release test (tests/test_fu_hook_noop.py) derives the registered set independently.
+# pre-release test ((test not in this release)) derives the registered set independently.
 HOOK_POINTS: Dict[str, str] = {
     "claude:PreToolUse": "deny-guard",
     "claude:PostToolUse": "post-tool-use-hook",
@@ -117,11 +135,11 @@ HOOK_POINTS: Dict[str, str] = {
     "compact": "hook-point-compact",
 }
 
-#: hook points the pre-release coverage test ("every hook is functional", tests/test_fu_hook_noop.py part g) exempts,
+#: hook points the pre-release coverage test ("every hook is functional", (test not in this release) part g) exempts,
 #: BY NAME, each WITH ITS REASON. The exemption is explicit (a named table entry), never an omission. The statusline
 #: hook is exempt (the operator's decision, 2026-10-01): it has its own tests. It fires constantly and carries no user intent, so it never emits (exclusion-statusline) and is not in
 #: HOOK_POINTS. Adding a name here needs a reason that cites the operator's answer and own-test files that exist
-#: (tests/test_x26_d3_statusline_exemption.py checks both). Every hook NOT named here stays checked.
+#: ((test not in this release) checks both). Every hook NOT named here stays checked.
 HOOK_COVERAGE_EXEMPTIONS: Dict[str, str] = {
     "claude:statusLine": (
         "The pilot exempted it (decision of 2026-10-01): "
@@ -474,6 +492,8 @@ def _feature_event(feature_id: Any, actor: Any, surface: Any, project: Any, outc
         return _note_drop("outcome")
     if surface == "hook" and outcome is None:
         return _note_drop("hook outcome required")
+    if outcome in RM_GUARD_OUTCOMES and (surface != "hook" or feature_id != RM_GUARD_FEATURE_ID):
+        return _note_drop("outcome")        # these sub-outcomes belong to the deny-guard hook feature only
     if outcome == "noop" and (surface != "hook" or not noop_on):
         return _note_drop("noop")
     if project is not None and not isinstance(project, str):

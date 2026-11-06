@@ -12,7 +12,7 @@
  *
  * Neutral styling on purpose: staleness is informational, not an alarm.
  * UMD: window.GmBuildChip in the browser, module.exports under node
- * (tests/test_rm1a_build_stamp.py).
+ * ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

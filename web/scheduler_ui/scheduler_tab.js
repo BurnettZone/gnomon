@@ -109,7 +109,7 @@
         { key: "Pin", value: j.pin && j.pin.ok ? "matches what you confirmed" : "DOES NOT MATCH: refused (" + (j.pin && j.pin.failed) + ")" },
         { key: "Enabled", value: j.enabled ? "yes" : "paused" },
       ];
-      v.jobText = (j.action && j.action.text) || "";
+      v.jobText = (j.action && j.action.text) || (j.action && j.action.pair ? "Backup pair: " + j.action.pair : "");
       v.descriptor = j.descriptor; v.steps = j.steps || []; v.pinOk = !!(j.pin && j.pin.ok); v.enabled = !!j.enabled; v.done = !!j.done;
     }
     v.rows = j ? v.jobRows : v.pendingRows;
@@ -131,7 +131,7 @@
   }
 
   function buildRunRow(r) {
-    const chip = resultChip(r.result, (r.outcome ? r.outcome + " · " : "") + (r.result || ""));
+    const chip = resultChip(r.result, (r.plugin_state === "in-progress" ? "in progress · " : "") + (r.outcome ? r.outcome + " · " : "") + (r.result || ""));
     return { run_id: r.run_id, job_id: r.job_id, chip: chip, failure: chip.failure,
       title: (r.job_id || "?") + " · " + (r.trigger || "") + " · slot " + (r.slot_utc || ""),
       sub: whenText(r.ts) + (r.reason ? " · " + r.reason : "") + (r.flagged ? " · FLAGGED" : "") };

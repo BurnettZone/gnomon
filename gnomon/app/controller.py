@@ -24,7 +24,10 @@ so tests exercise the wiring without spawning a window.
 
 from __future__ import annotations
 
+import errno
 import os
+import re
+import socket
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -49,6 +52,44 @@ def default_sessions_root() -> str:
     from ..config import sessions_root_default
 
     return sessions_root_default()
+
+
+#: ``hub-mcp-endpoint-stable``: the env var (set in the web job's launchd plist, beside
+#: ``--port 8770``) that pins the hub's MCP HTTP port, so the url a session's Claude Code was handed at launch
+#: survives a web-job restart. Unset or ``0`` = an ephemeral port (the behaviour before the fix).
+HUB_MCP_PORT_ENV = "GNOMON_HUB_MCP_PORT"
+
+
+def resolve_hub_mcp_port(environ: Optional[Dict[str, str]] = None) -> "tuple[int, Optional[str]]":
+    """``(port, note)`` from :data:`HUB_MCP_PORT_ENV`. ``0`` means ephemeral. A value that is not a plain
+    integer in 1024..65535 is IGNORED (ephemeral) with a note saying so; never guessed or coerced."""
+    env = os.environ if environ is None else environ
+    raw = env.get(HUB_MCP_PORT_ENV)
+    if raw is None or raw.strip() in ("", "0"):
+        return 0, None
+    text = raw.strip()
+    # ONLY plain ASCII decimal digits, at most 5 of them: ``str.isdigit()`` is True for superscript, fullwidth and
+    # Arabic-Indic digits (``int()`` then raises or accepts a lookalike), and ``int()`` of a 5000-digit string raises
+    # on the interpreter's digit limit. A regex match never converts anything it has not already bounded.
+    if re.fullmatch(r"[0-9]{1,5}", text):
+        try:
+            value = int(text)
+        except ValueError:  # unreachable for [0-9]{1,5}; kept so that NO input can ever raise out of this function
+            value = -1
+        if 1024 <= value <= 65535:
+            return value, None
+    return 0, f"{HUB_MCP_PORT_ENV}={raw!r} ignored (not an integer in 1024..65535); hub MCP port is ephemeral"
+
+
+def loopback_port_answers(port: int, timeout: float = 0.5) -> bool:
+    """True when something already ACCEPTS connections on 127.0.0.1:``port``. A wildcard (0.0.0.0) listener
+    does not make a loopback ``bind`` fail on macOS (SO_REUSEADDR), but it does answer a loopback connect, so
+    this is how a squatter of that kind is seen before the hub shares its port number."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -137,6 +178,31 @@ def _flag_from_config(name: str, config: Any) -> bool:
         return False
 
 
+def _make_dsd_store(root: str, registry: Any, config: Any):
+    """The hub's DSD store. Gnomon's own ``DSDStore``, unless the flag ``dsd_engine_adapter`` is ON and the
+    ``dsd_engine`` package is importable, in which case the adapter's engine-backed subclass (decided when the web job starts).
+    The adapter module is imported only inside this function and only with the flag ON."""
+    store = DSDStore(root=root, registry=registry)
+    try:
+        if not _flag_from_config("dsd_engine_adapter", config):
+            return store
+        from .. import dsd_adapter
+
+        if not dsd_adapter.available():
+            dsd_adapter.warn_once_unavailable("the hub's DSD store")
+            return store
+        return dsd_adapter.make_store_class()(root=root, registry=registry)
+    except Exception as exc:  # noqa: BLE001 - no engine fault may stop the web job from starting: Gnomon's own store
+        try:
+            import sys
+
+            print(f"[gm-dsd-adapter] dsd_engine_adapter: the hub's DSD store keeps Gnomon's own code "
+                  f"({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return store
+
+
 class Controller:
     """Headless application logic for the Gnomon GUI.
 
@@ -196,7 +262,7 @@ class Controller:
             runtime_root = self._config.runtime_root
             self._hub = Hub(
                 registry=registry,
-                dsd_store=DSDStore(root=self._intelligences_root, registry=registry),
+                dsd_store=_make_dsd_store(self._intelligences_root, registry, self._config),
                 app_lifecycle=AppLifecycle(
                     registry=AppRegistry(default_registry_path(runtime_root)),
                     state_root=default_state_root(runtime_root),
@@ -493,16 +559,40 @@ class Controller:
 
     # -- hub lifecycle -------------------------------------------------------
 
-    def start_hub(self, mcp_port: int = 0, rendezvous_port: int = 0) -> Dict[str, object]:
+    def start_hub(self, mcp_port: Optional[int] = None, rendezvous_port: int = 0) -> Dict[str, object]:
         """Start the co-hosted hub (MCP HTTP + rendezvous) on background threads.
-        Idempotent: a second call is a no-op that returns the current addresses."""
+        Idempotent: a second call is a no-op that returns the current addresses.
+
+ ``mcp_port`` None (the web job's call) = :func:`resolve_hub_mcp_port` (
+        ``hub-mcp-endpoint-stable``): a pinned port is reused at every start, so a session's launch-time hub url
+        survives a restart. If the pinned port is TAKEN the hub still starts, on an ephemeral port, and
+        ``mcp_port_note`` says so (the dashboard must never lose its hub to a squatter; sessions launched before
+        this start are then cut off exactly as before the fix, and the note is how a reader learns that)."""
         if self._hub_started:
             return {
                 "mcp_url": self.hub_url,
                 "rendezvous_address": self._hub.rendezvous_address,
                 "already_started": True,
             }
-        info = self._hub.start(mcp_port=mcp_port, rendezvous_port=rendezvous_port)
+        note: Optional[str] = None
+        if mcp_port is None:
+            mcp_port, note = resolve_hub_mcp_port()
+        fell_back = "sessions launched before this start cannot reach the hub until relaunched"
+        if mcp_port and loopback_port_answers(mcp_port):
+            # P3-1: a listener on any interface (0.0.0.0 included) already answers here: treat the port as taken.
+            note = (f"pinned hub MCP port {mcp_port} is already answering on 127.0.0.1 (another listener holds it); "
+                    f"fell back to an ephemeral port: {fell_back}")
+            mcp_port = 0
+        try:
+            info = self._hub.start(mcp_port=mcp_port, rendezvous_port=rendezvous_port)
+        except OSError as exc:
+            if not mcp_port or exc.errno not in (errno.EADDRINUSE, errno.EACCES, errno.EADDRNOTAVAIL):
+                raise
+            note = (f"pinned hub MCP port {mcp_port} could not be bound ({exc.strerror or exc}); fell back to an "
+                    f"ephemeral port: {fell_back}")
+            info = self._hub.start(mcp_port=0, rendezvous_port=rendezvous_port)
+        if note:
+            info["mcp_port_note"] = note
         self._hub_started = True
         rv = self._hub.rendezvous_address
         self._rendezvous_port = rv[1] if rv else None

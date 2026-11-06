@@ -123,8 +123,8 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
     # g56: the Config-tab toggle for the DSD tab's open-by-id box.
     FieldSpec("flags.dsd_id_lookup", "DSD tab: open a DSD by id", "bool",
               "Show a box on the DSD tab where you paste or type a DSD id (for example) and the DSD "
-              "opens: as a form if it is still pending, read-only if it is answered. OFF by default; the DSD tab is "
-              "unchanged while it is off."),
+              "opens: as a form if it is still pending, read-only if it is answered. ON by default (its review passed); "
+              "turn it off here and the DSD tab is exactly as it was before the box existed."),
     # confirm-proof fix round (audit F1): the two SECURITY flags. Turning one OFF here needs a passed presence check
     # (the server asks macOS); the dashboard shows a warning banner while either is OFF.
     FieldSpec("flags.confirm_proof", "Security: Apps confirm needs your Mac password", "bool",
@@ -148,6 +148,35 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
               "with the time left when the prompt shows a countdown, and show a waiting badge on that agent's row. No alert "
               "for the agent whose console you typed in during the last 5 minutes. NEEDS the alerts flag: with alerts OFF "
               "nothing is delivered (the badge still shows). A running agent session reads this at its next launch."),
+    # (g56, g82): the Config-tab toggle for reading the permission box off a rendered screen. A security flag that ships OFF:
+    # turning it ON asks for the Mac password / Touch ID check now (bound to "on:box_by_screen"); turning it OFF asks for nothing.
+    FieldSpec("flags.box_by_screen", "Security: read the permission box off a rendered screen", "bool",
+              "When ON, Gnomon draws what each agent's terminal shows into a hidden copy of the screen and treats a permission box as "
+              "up while that copy shows it, and also whenever it cannot tell. While the box is up, or Gnomon cannot tell, lines Gnomon "
+              "would type into that agent (notices, nudges, messages) are HELD, and they are typed only after the screen has shown no "
+              "box for 3 seconds. There is no clock that ends a hold: a false hold can stop a session until you answer the box, or "
+              "resize the terminal window (the agent's screen then repaints, and the hold ends if no box is up), or "
+              "clear the held lines (\\approve --into-dialog to force, \\reject to drop), or relaunch it. A session needs pyte "
+              "installed to start while this is ON, or its launch is refused. Turning this ON asks for your Mac password / Touch ID "
+              "now; turning it OFF asks for nothing. OFF by default; a running agent session reads this at its next launch."),
+    # (g56): the Config-tab toggle for the command guard's refusal of a recursive delete whose target is built. It is the
+    # back-out named by the land: this row OFF, no code revert, no terminal.
+    FieldSpec("flags.refuse_built_rm_target", "Command guard: refuse a recursive delete whose target is built", "bool",
+              "When an agent runs rm -r, rm -rf or rm --recursive on a folder spelled with a variable (\"$SCRATCH/ledger\"), a "
+              "command substitution, or fed in by xargs, parallel or find -exec, the command guard refuses it and tells the agent to "
+              "write the folder's full literal path instead, or to leave it in place and say so. Literal paths, deletes that are not "
+              "recursive, wildcards, $HOME and $PWD and ${VAR:?} forms are not refused by this version. OFF: the guard decides as it did "
+              "before and only records what it would have refused. The guard reads this on every command, so a change applies at once; "
+              "if the machine config cannot be read the guard treats it as OFF and records that."),
+    # (g56, g145): the Config-tab toggle for the config flags watcher. Its alert shows even while the alerts flag is OFF.
+    FieldSpec("flags.config_flags_watch", "Warn when a flag disappears from the machine config", "bool",
+              "Every 60 seconds the web job reads the flags in the machine config (it never writes the file) and raises ONE alert when "
+              "a flag you set disappears or changes, when the whole flags section goes, or when an old-format flags key appears. "
+              "A change you make on this page raises no alert; a hand edit of the file does. Related to the alerts flag: this alert "
+              "shows even while alerts is OFF (for this one alert only), so losing the alerts flag does not hide the loss. Turning "
+              "this row OFF here stops it at once; a hand edit of this key is read at the next web job start. "
+              "ON by default. It only reads the file: it watches the machine config's flags and alerts if flags vanish or "
+              "the file becomes unreadable. To turn it off, switch this row OFF."),
     # (security setting, g82): a TOP-LEVEL key, not a flag. Turning it OFF needs a passed presence check (ConfigStore.save).
     FieldSpec("guard_fail_closed", "Security: block commands when the deny guard cannot start", "bool",
               "ON (default): when the deny guard cannot start, every command is refused with a plain message that names the failure and "
@@ -235,7 +264,9 @@ class ConfigController:
              "field_keys": ["hook_manifest", "operator_command_plane",
                             "flags.hook_noop_events", "flags.dsd_id_lookup", "agent_launch_enabled",
                             "flags.confirm_proof", "flags.dsd_submit_proof",
-                            "flags.app_activity_presence", "flags.waiting_on_operator_alert", "guard_fail_closed"]},
+                            "flags.app_activity_presence", "flags.waiting_on_operator_alert", "flags.refuse_built_rm_target",
+                            "flags.config_flags_watch", "flags.box_by_screen",
+                            "guard_fail_closed"]},
             {"key": "mcp", "title": "MCP endpoints",
              "field_keys": [], "surface": "mcp_endpoints"},
         ]

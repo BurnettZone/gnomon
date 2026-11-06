@@ -213,6 +213,36 @@ class Actuator:
     # -- verbs ---------------------------------------------------------------
 
     @staticmethod
+    def _not_cleared_note(clear_plan: Any, outcome: Any) -> Dict[str, Any]:
+        """what the agent is told when an engaged command was dropped. Under \\pause the operator must \\resume (a retry
+        cannot work, and adds no second copy of his text); otherwise a retry is fine."""
+        paused = isinstance(outcome, Outcome) and "\\resume" in str(outcome.reason or "")
+        if paused:
+            note = ("NOT cleared and NOT sent: the session is PAUSED, so the command was dropped (never queued) and the operator's "
+                    "line is untouched. Nothing can be sent until the operator types \\resume; a copy of his text is saved once in "
+                    "saved_path (a repeat call while paused adds no second copy).")
+        else:
+            note = ("NOT cleared and NOT sent: the command was dropped (never queued) and the operator's line is untouched; a copy "
+                    "of his text is in saved_path. Call again.")
+        return {"saved_path": clear_plan.path, "paused": paused, "note": note}
+
+    @staticmethod
+    def _save_failed(out: Dict[str, Any], cleared: Dict[str, Any]) -> None:
+        """The command WAS sent (and the first part of his text was saved first), but text typed on his line after that save could
+        not be saved yet. The result says SENT: ``ok`` stays true and no ``decision`` is set (a caller keyed on either must not
+        conclude nothing was typed, and must not send the command again), so the same fields hold for compact and exit, with a hook
+        MODIFY (which then sets ``decision`` "modify" afterwards) and with compact_plain_messages. What is not saved is named under
+        ``operator_line_save_failed``; the harness keeps it and retries the save."""
+        out["operator_line_save_failed"] = {
+            "sent": True,
+            "unsaved": "text the operator typed after the first part of his text was saved",
+            "saved_path": cleared.get("saved_path"),
+            "first_part_saved": True,
+            "kept_for_retry": bool(cleared.get("kept_for_retry")),
+            "error": cleared["error"],
+        }
+
+    @staticmethod
     def _outcome_fields(outcome: Any) -> Dict[str, Any]:
         """Response keys for a NON-allow gate outcome (none for ALLOW — so a
         hook-less response is byte-identical to the pre-hooks one)."""
@@ -270,9 +300,45 @@ class Actuator:
                         "reasons": list(verdict.reasons), "error": verdict.error}
             return {"ok": False, "action": "inject", "decision": "refused", "reasons": list(shared),
                     "error": "inject REFUSED: " + _gate_reason(shared) + " (pilot ruling dsd-1a2b3c4d5e3 D2)"}
-        outcome = self._injector.inject_line(text, clear=do_clear, source=source,
-                                             trigger=trigger, meta=meta)
+        # (flag clear_line_for_compact_and_exit, default OFF): the agent's OWN inject whose whole text, trimmed, is
+        # /exit goes ahead over the operator's line once his text is saved, unless a box is up (then it is refused, never
+        # held). Any other text and any other source is untouched. Flag OFF: ``clear_decision`` answers ``off`` and nothing
+        # below changes.
+        clear_plan = None
+        if self._compact_gate is not None and source == SOURCE_SELF_VERB:
+            from .line_clear import COMMAND_EXIT, is_exit_text
+
+            if is_exit_text(text):
+                dec = self._compact_gate.clear_decision(COMMAND_EXIT)
+                if dec.kind == "refuse":
+                    return {"ok": False, "action": "inject", "decision": "refused", "reasons": [dec.reason],
+                            "error": "exit REFUSED: " + (dec.message or "")}
+                if dec.kind == "clear" and dec.plan is not None:
+                    err = self._compact_gate.persist_clear(dec.plan)
+                    if err is not None:
+                        return {"ok": False, "action": "inject", "decision": "refused",
+                                "reasons": ["operator-line-save-failed"], "error": "exit REFUSED: " + err}
+                    clear_plan = dec.plan
+        if clear_plan is not None:
+            do_clear = True
+            text = text.strip()
+            # the capability is set inside Injector.inject_line (its one call site), never by a frame
+            outcome = self._injector.inject_line(text, clear=do_clear, source=source,
+                                                 trigger=trigger, meta=meta, line_takeover=True)
+        else:
+            outcome = self._injector.inject_line(text, clear=do_clear, source=source,
+                                                 trigger=trigger, meta=meta)
         out: Dict[str, Any] = {"ok": True, "action": "inject"}
+        if clear_plan is not None:
+            if isinstance(outcome, Outcome) and outcome.written:
+                got = self._compact_gate.commit_clear(clear_plan)
+                if got.get("save_failed"):
+                    self._save_failed(out, got)
+                else:
+                    out["cleared_operator_line"] = got
+            else:
+                self._compact_gate.cancel_clear(clear_plan, "exit not written (hook DENY/DEFER)")
+                out["operator_line_not_cleared"] = self._not_cleared_note(clear_plan, outcome)
         if skip_clear:
             out["skip_clear"] = True
         if do_clear:
@@ -359,11 +425,16 @@ class Actuator:
             takeover = verdict
             if verdict.takeover_text is not None:
                 clear = True
+            # the gate SAVED the operator's line (any idle time, exact or not) and lets the compact go; the
+            # ESC ESC clear is then MANDATORY too, or the compact would merge into the text.
+            if verdict.line_clear is not None:
+                clear = True
         # Part-3 fail-loud: open the confirmation epoch BEFORE actuating, so a
         # fast PreCompact cannot be attributed to a previous compact.
         if self._compact_confirmer is not None:
             self._compact_confirmer.arm()
-        if takeover is not None and takeover.takeover_text is not None:
+        clear_plan = takeover.line_clear if takeover is not None else None
+        if (takeover is not None and takeover.takeover_text is not None) or clear_plan is not None:
             outcome = self._injector.compact(direction, clear=bool(clear), source=source, line_takeover=True)
         else:
             outcome = self._injector.compact(direction, clear=bool(clear), source=source)
@@ -372,7 +443,22 @@ class Actuator:
                 self._compact_gate.commit_takeover(takeover)
             else:
                 self._compact_gate.cancel_takeover(takeover, "compact not written (hook DENY/DEFER)")
+        cleared: Optional[Dict[str, Any]] = None
+        not_cleared: Optional[Dict[str, Any]] = None
+        if clear_plan is not None:
+            if isinstance(outcome, Outcome) and outcome.written:
+                cleared = self._compact_gate.commit_clear(clear_plan)
+            else:
+                self._compact_gate.cancel_clear(clear_plan, "compact not written (hook DENY/DEFER)")
+                not_cleared = self._not_cleared_note(clear_plan, outcome)
         out: Dict[str, Any] = {"ok": True, "action": "compact"}
+        if not_cleared is not None:
+            out["operator_line_not_cleared"] = not_cleared
+        if cleared is not None:
+            if cleared.get("save_failed"):
+                self._save_failed(out, cleared)
+            else:
+                out["cleared_operator_line"] = cleared
         from . import compact_messages as _cm   # pre-review B3 (flag compact_plain_messages; OFF = no key)
 
         # said only when the compact was really typed: never on a hook DENY (ok false) or a DEFER (held for the operator)

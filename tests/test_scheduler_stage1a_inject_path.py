@@ -16,13 +16,16 @@ FORBIDDEN_CALLS = {("os", "system"), ("os", "execv"), ("os", "execvp"), ("os", "
                    ("os", "openpty"), ("os", "forkpty")}
 
 
-def violations(src: str, *, allow_route: bool) -> list:
+def violations(src: str, *, allow_route: bool, allow_subprocess: bool = False) -> list:
+    """``allow_subprocess`` is for gnomon/scheduler/backup_job.py ONLY (GM-BKP-G-SCRIPT: the one spawn helper, which starts the
+    Backup plug-in through the Apps exec check); every other module, engine.py included, may not import subprocess."""
     tree = ast.parse(src)
     out = []
+    forbidden = FORBIDDEN_IMPORTS - ({"subprocess"} if allow_subprocess else set())
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
-            out += [f"import {a.name}" for a in n.names if a.name.split(".")[0] in FORBIDDEN_IMPORTS]
-        elif isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] in FORBIDDEN_IMPORTS:
+            out += [f"import {a.name}" for a in n.names if a.name.split(".")[0] in forbidden]
+        elif isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] in forbidden:
             out.append(f"from {n.module}")
         elif isinstance(n, ast.Attribute) and n.attr in FORBIDDEN_NAMES and not (allow_route and n.attr == "route"):
             out.append(f".{n.attr}")
@@ -55,13 +58,18 @@ def test_only_inject_py_touches_registry_route_and_no_scheduler_module_reaches_i
     assert "inject.py" in mods and "engine.py" in mods
     bad = {}
     for f, src in mods.items():
-        v = violations(src, allow_route=(f == "inject.py"))
+        v = violations(src, allow_route=(f == "inject.py"), allow_subprocess=(f == "backup_job.py"))
         if v:
             bad[f] = v
     assert bad == {}, bad
     assert ".route(" in mods["inject.py"] and ".route(" not in "".join(s for f, s in mods.items() if f != "inject.py")
     # the engine reaches a session ONLY through inject.send (which is the one place that calls registry.route)
     assert "_inject.send(" in mods["engine.py"]
+    # the ONE spawn helper (GM-BKP-G-SCRIPT): only backup_job.py imports subprocess, and nothing else in the package does
+    assert "import subprocess" in mods["backup_job.py"]
+    assert [f for f, src in mods.items() if re.search(r"^\s*(import subprocess|from subprocess)", src, re.M)] == ["backup_job.py"]
+    assert violations("import subprocess\n", allow_route=False, allow_subprocess=True) == []      # the allowance is real ...
+    assert violations("import subprocess\n", allow_route=False)                                   # ... and only where it is passed
 
 
 def test_the_scan_itself_can_fail_positive_controls():

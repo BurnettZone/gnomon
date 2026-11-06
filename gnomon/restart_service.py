@@ -11,7 +11,7 @@ policy says ``deny``:
       -> PREFLIGHT (silent | disruptive) -> [refuse unless coordinated / acknowledged]
       -> ACT -> VERIFY (bounded) -> NOTIFY -> PROVENANCE
 
-⛔ SAFETY (binding, statically tested by ``tests/test_x30_restart_service.py``)
+⛔ SAFETY (binding, statically tested by ``(test not in this release)``)
 --------------------------------------------------------------------------
 * The ONLY process actions in this module are two fixed argv lists, run by ONE
   ``subprocess.run`` call site (``_run_argv``), never through a shell:

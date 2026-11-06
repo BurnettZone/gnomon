@@ -12,7 +12,7 @@
  *
  * Returns plain strings; the caller renders with textContent only.
  * UMD: window.GmQuiescentChip in the browser, module.exports under node
- * (tests/test_rm3b_quiescent.py).
+ * ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

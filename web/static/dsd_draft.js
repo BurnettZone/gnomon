@@ -3,7 +3,7 @@
  * operator-observed defect 2026-09-29: a DSD arriving mid-answer auto-switched the
  * page and every chosen answer + comment was lost. This module holds the pure
  * decisions app.js consults, kept DOM-free so they are behaviour-tested under
- * node (tests/test_web_dsd_draft.py):
+ * node ((test not in this release)):
  *
  *   hasOperatorInput / shouldAutoSwitch — never hijack a form with input;
  *   completeness — the pure Save-gate mirror (the server is the authority);

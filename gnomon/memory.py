@@ -514,7 +514,7 @@ def remember(instance_id: str, kind: Optional[str], summary: str, what: str, *,
 # (no daemon needed); the first write of a session CREATES the file (create mode), a later one appends.
 # Read-back: :func:`recall_progress` finds the latest compaction time of THIS session from THIS session's injection log
 # (a bounded tail read) and returns this session's entries written after it. No boot macro selects the ``-PROG-`` id
-# category (tests/test_x92_progress_entries.py renders a definition against a corpus that holds entries).
+# category ((test not in this release) renders a definition against a corpus that holds entries).
 
 #: The file's schema: the MAJOR version rides in the front matter ``doctype`` as ``progress-v<major>`` (the engine's
 #: create writer takes no other front-matter key). A reader MUST refuse a file whose major is above its floor.

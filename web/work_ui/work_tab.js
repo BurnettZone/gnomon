@@ -16,7 +16,7 @@
  * both scroll positions; the time the data was READ is shown ("as of ...", g102).
  *
  * The pure view builders (buildOverview, buildAgent, ageText, intervalText, statusView) have no DOM and are tested under node
- * (tests/test_owl_s2_ui.py). UMD: window.GmWorkTab in the browser, module.exports under node.
+ * ((test not in this release)). UMD: window.GmWorkTab in the browser, module.exports under node.
  */
 (function (root, factory) {
   "use strict";

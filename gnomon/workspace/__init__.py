@@ -26,7 +26,7 @@ they are also listed in the S1 report so the Diamond can check the checklist rul
    :class:`rules.ConverterRules`: kind rule table, DATA-root store table, spec claims, heuristics). A new
    engine rule that needs a deployment literal adds a field to ``ConverterRules``; it never hard-codes it.
 4. ``ENTITY_DISPOSITION`` in :mod:`.entities`: every ``-*`` node has a converter disposition; a
-   new entity row in the spec without one fails ``tests/test_x13s1_entity_dispositions.py`` (g25 reader
+   new entity row in the spec without one fails ``(test not in this release)`` (g25 reader
    with a floor).
 5. ``prefix-registry.json`` (DATA) built by :mod:`.registry`: add-backlog / add-corpus /
    add-workspace (S2) must refuse a prefix already registered, honouring ``legacy-shared``.
@@ -39,7 +39,7 @@ they are also listed in the S1 report so the Diamond can check the checklist rul
 8. The ``deploy_root`` config key (``config.DEFAULT_DEPLOY_ROOT``, read through :mod:`.deploy`): the ONE
    place the DEPLOY root's physical name lives (provisional until the operator picks it). Nothing else in the
    package or its tests may spell it; the deployment's own tests assert the key points at its directory.
-9. ``tests/test_x13s1_neutrality.py``: NEUTRALITY of this package (code AND tests, D49 D1). Its
+9. ``(test not in this release)``: NEUTRALITY of this package (code AND tests, D49 D1). Its
    identifier list is the contract: a new deployment-specific literal is added to the list (and the
    literal moves to the deployment), never allow-listed into the package.
 """
@@ -72,7 +72,7 @@ SLICE = "X13-S1"
 #     never read from ``workspaces/**`` at relaunch. ``launchhook.prepare`` is where it is assembled.
 # 15. ``events.append_event`` is the ONE way to raise an alert/notice: per-target receipts are follow-up events (``ref``);
 #     a re-tag is an appended ``retag`` event (the log is append-only).
-# 16. ``tests/test_x13s2_safety_paths.py``'s ``SAFETY_MODULES`` / neutrality scope: a new S2-style module is added to the
-#     neutrality scan (``tests/test_x13s1_neutrality.py`` covers every ``x13s*`` test and this package).
+# 16. ``(test not in this release)``'s ``SAFETY_MODULES`` / neutrality scope: a new S2-style module is added to the
+#     neutrality scan (``(test not in this release)`` covers every ``x13s*`` test and this package).
 # ---------------------------------------------------------------------------------------------------------------
 SCOPE_CORE_FLAG_NAME = "workspace_scope_core"

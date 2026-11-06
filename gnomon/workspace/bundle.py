@@ -11,7 +11,7 @@ A relaunch reads ONLY this bundle and the LIVE ``machine.json`` (the machine lay
 layers forward (:func:`copy_forward`: generation + 1, ``copied-from`` the previous bundle's hash).
 
 I6: this module is a MACHINE SAFETY PATH. It imports no workspace-model code (:mod:`.model`) and opens nothing under
-``workspaces/``; ``tests/test_x13s2_safety_paths.py`` checks both (an import check and a file-access trace with a planted
+``workspaces/``; ``(test not in this release)`` checks both (an import check and a file-access trace with a planted
 violation as positive control). A missing or corrupt bundle is a loud refusal (:class:`BundleError`): a relaunch is never
 silently done from partial state (ENT-HANDOVER ``unclean-boot``).
 

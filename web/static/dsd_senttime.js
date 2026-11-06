@@ -8,7 +8,7 @@
  * unknown": never an epoch-zero (1970) date and never a guessed one.
  *
  * UMD: window.GmDsdSentTime in the browser, module.exports under node
- * (tests/test_web_dsd_senttime.py).
+ * ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

@@ -37,6 +37,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import enum
+import functools
 import hashlib
 import json
 import os
@@ -81,6 +82,10 @@ LINE_TAKEOVER_CAP = object()
 #:   3. folder-trust accepter: capability FOLDER_TRUST_CAP, source ``bootstrap`` (startup.py).
 #:   4. D50 takeover compact: capability LINE_TAKEOVER_CAP, source ``self-verb`` (injector.compact via
 #:      actuator after CompactGate.check); still WAITS (is dropped) for an open dialog.
+#: (flag clear_line_for_compact_and_exit, default OFF) uses the SAME capability for the agent's own /exit
+#:      (injector.inject_line(line_takeover=True)) and for a compact over a line the D3 takeover cannot take: the same
+#:      call-path capability, source ``self-verb`` only, text saved first, dropped (never queued) for an open dialog. This
+#: widens item 2(d) of g79-amendment-bus-inject-2026-10-03; the amendment is placed at build.
 #:   5. ``optap.restore_unsent`` (the restore of his own saved line after a takeover compact): does NOT go
 #:      through ``decide`` (ledgered by ``run_ledgered``, route ``restore``). Bound to the compact gate's call
 #:      path by being called ONLY from ``compact_gate`` (call-site pin test) and by an in-tap LINE-EMPTY GUARD
@@ -669,6 +674,15 @@ class Outcome:
 DIALOG_READER_FAILED = "dialog-reader-failed"
 
 
+def _release_ordered(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run an :class:`InjectionGate` method under its ``_order_lock``."""
+    @functools.wraps(fn)
+    def _wrapped(self: "InjectionGate", *args: Any, **kwargs: Any) -> Any:
+        with self._order_lock:
+            return fn(self, *args, **kwargs)
+    return _wrapped
+
+
 class InjectionGate:
     """Pipeline + provenance + the operator's controls, enforced at the writer.
 
@@ -718,6 +732,14 @@ class InjectionGate:
             collections.OrderedDict())
         self._next_held = 1
         self._lock = threading.RLock()
+        #: (g79 order clause): every path that POPS a held item and WRITES it
+        #: (``release_modal_holds`` / ``approve``), or decides whether a fresh event may write past the queue
+        #: (``decide``), or drops held items (``reject``), runs under this ONE re-entrant lock, held ACROSS the
+        #: write. ``_lock`` alone guarded the pop but not the write, so a second thread could write a LATER item
+        #: between another thread's pop and its write (the producer's order broken; measured, specs/07).
+        #: Separate from ``_lock`` so readers (``held``, ``status``) never wait behind a PTY write. The
+        #: production pump calls the gate from one thread, where this lock is never contended.
+        self._order_lock = threading.RLock()
         #: (2026-10-03): ``() -> dialog name | None`` (a
         #: :class:`~gnomon.harness.modal_prompt.ModalGuard`.check). While it reports an open
         #: AskUserQuestion / ExitPlanMode (or screen-seen dialog), EVERY non-operator injection is
@@ -786,6 +808,9 @@ class InjectionGate:
         self._line_noted: set = set()
         self._line_check_failing = False   # one modal-guard record per line-reader outage (round 3 P2-4)
         self.modal_stuck: Optional[Dict[str, Any]] = None
+        #: ``on_dialog_held(info)`` fires when a line is held for an open DIALOG (not for the operator's line): ``info`` has
+        #: ``held`` (how many lines wait) and ``held_id``. ``None`` (every launch with the flag ``box_by_screen`` OFF) = nothing is called.
+        self.on_dialog_held: Optional[Callable[[Dict[str, Any]], None]] = None
 
     # -- records -------------------------------------------------------------
 
@@ -1123,6 +1148,7 @@ class InjectionGate:
             except Exception:  # noqa: BLE001 - visibility never breaks the pump
                 pass
 
+    @_release_ordered
     def release_modal_holds(self) -> List[int]:
         """Release the modal-held events, oldest first, once no dialog is open (the proxy ticks this;
         ``decide`` also calls it first so a new injection never jumps the queue). While the operator has
@@ -1169,6 +1195,22 @@ class InjectionGate:
                 and ev.meta.get(FOLDER_TRUST_CAP_KEY) is FOLDER_TRUST_CAP)
 
     @staticmethod
+    def _x121_on() -> bool:
+        """Is's flag on? Read at each use; any failure reads OFF. Only called for an event that carries the capability."""
+        try:
+            from .line_clear import enabled
+
+            return bool(enabled())
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _carries_line_cap(ev: InjectionEvent) -> bool:
+        """The event entered through the one call path that stamps :data:`LINE_TAKEOVER_CAP` (source ``self-verb`` only)."""
+        return (ev.source == SOURCE_SELF_VERB and isinstance(ev.meta, dict)
+                and ev.meta.get(LINE_TAKEOVER_CAP_KEY) is LINE_TAKEOVER_CAP)
+
+    @staticmethod
     def _line_exempt(ev: InjectionEvent) -> bool:
         """Never line-held: the operator's own text, the folder-trust accepter (both via ``_modal_exempt``,
         by call path) and the D50 takeover compact (:data:`LINE_TAKEOVER_CAP`, by call path, source
@@ -1189,6 +1231,16 @@ class InjectionGate:
         except Exception:  # noqa: BLE001 - visibility never breaks the gate
             pass
 
+    def _notify_dialog_held(self, held_id: int) -> None:
+        cb = self.on_dialog_held
+        if cb is None or self._modal_why.get(held_id) != "dialog":
+            return
+        try:
+            cb({"held": len([i for i in self._modal_ids if i in self._held]), "held_id": held_id})
+        except Exception:  # noqa: BLE001 - visibility never breaks the gate
+            pass
+
+    @_release_ordered
     def decide(self, event: InjectionEvent, emit: Callable[[InjectionEvent], None]) -> Outcome:
         exempt0 = self._modal_exempt(event)
         if not exempt0 and self._modal_ids:
@@ -1196,6 +1248,27 @@ class InjectionGate:
         with self._lock:
             result = self.evaluate(event)
             ev = result.event
+            # (F1, F4), ONLY with the flag clear_line_for_compact_and_exit ON (flag OFF: this block does nothing and every
+            # decision is exactly what it was, the D50 takeover compact included): an event that entered carrying the line-takeover
+            # capability has had its text SAVED. If the hook pipeline DEFERS it (\pause, a DEFER hook) it is DROPPED with a record,
+            # never queued: a queued one would release later, with its ESC ESC, over whatever the operator has typed since. If a MODIFY
+            # rewrote an engaged /exit it is dropped too (the content IS what is typed). A compact is not dropped for a MODIFY: its typed
+            # bytes come from meta compact_argument and clear, never from event.content.
+            if self._carries_line_cap(event) and self._x121_on():
+                drop = None
+                if result.decision is Decision.DEFER:
+                    drop = ("the session is paused (\\resume lifts it)" if self.paused
+                            else f"a hook deferred it ({result.reason})")
+                elif (result.decision in WRITING_DECISIONS and event.content.strip() == "/exit"
+                      and (ev.content != event.content or ev.clear != event.clear)):
+                    drop = "a hook rewrote the /exit"
+                if drop is not None:
+                    why = (f"command carrying the line-takeover capability DROPPED: {drop}; it is never queued and never typed "
+                           "other than as saved (its text was saved before; the operator's line is untouched)")
+                    rec = self._event_record(event, Decision.DENY.value, why, handler="line-cap-drop",
+                                             trace=list(result.trace) + ["line-cap-dropped"])
+                    self.record("modal-guard", what="line-cap-dropped", reason=drop)
+                    return Outcome(Decision.DENY, why, None, rec["seq"])
             if result.decision in WRITING_DECISIONS and not (exempt0 or self._modal_exempt(ev)):
                 modal = self._modal_reason()
                 behind = bool(self._modal_ids)
@@ -1245,6 +1318,7 @@ class InjectionGate:
                                              held_id=held_id, trace=list(result.trace) + ["modal-hold"],
                                              modal=modal or "queued", **({"line_hold": line} if line else {}))
                     self._notify_broadcast_held(ev, held_id, why)
+                    self._notify_dialog_held(held_id)
                     return Outcome(Decision.DEFER, why, held_id, rec["seq"])
             if result.decision is Decision.DEFER:
                 held_id = self._next_held
@@ -1301,6 +1375,7 @@ class InjectionGate:
                 return []
             return [i] if i in self._held else []
 
+    @_release_ordered
     def approve(self, which: Any = "all", reason: str = "approved", *, force: bool = False) -> List[int]:
         """Release held injection(s) in order. ``force`` is the OPERATOR's explicit
         ``\\approve --into-dialog``: it releases even into an open dialog (and tells the guard to forget
@@ -1392,6 +1467,7 @@ class InjectionGate:
             released.append(i)
         return released
 
+    @_release_ordered
     def reject(self, which: Any = "all", reason: str = "rejected by operator") -> List[int]:
         rejected: List[int] = []
         for i in self._select(which):

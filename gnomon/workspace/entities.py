@@ -1,7 +1,7 @@
 """Entity dispositions (the converter's per-ENT rule) and the ENT-TOPIC shape.
 
 ``ENTITY_DISPOSITION`` maps every ``-*`` node of the spec to how S1's converter treats it.
-It is an EXTENSION POINT with a guard: tests/test_x13s1_entity_dispositions.py reads the spec's ENT ids
+It is an EXTENSION POINT with a guard: (test not in this release) reads the spec's ENT ids
 (a g25 reader with a floor) and fails when an ENT node has no disposition here, or this table names an
 ENT that no longer exists. A new entity added to the model therefore cannot be forgotten by the
 converter.

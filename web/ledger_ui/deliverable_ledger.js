@@ -10,7 +10,7 @@
  * operating system's opener and mark it seen; no path is ever sent. The server says whether to show it
  * (the list response's open_enabled).
  *
- * buildView() is pure (no DOM) and tested under node (tests/test_rm4a_deliverable_ledger.py).
+ * buildView() is pure (no DOM) and tested under node ((test not in this release)).
  * All DOM is built with textContent — no HTML strings. Design tokens come from styles.css
  * (macOS dark, system sans, no monospaced fonts).
  *

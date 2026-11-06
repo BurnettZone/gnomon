@@ -10,7 +10,7 @@
  *                if (sc) row.appendChild(noticeChipEl(sc));
  *
  * UMD: window.GmIdleSnoozeChip in the browser, module.exports under node
- * (tests/test_x48_idle_snooze.py).
+ * ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

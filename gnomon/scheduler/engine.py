@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import backup_job as _bkp
 from . import inject as _inject
 from . import model as _model
 from . import plan_usage as _plan_usage
@@ -66,7 +67,8 @@ class Scheduler:
     def __init__(self, root: str, *, registry: Any, clock: Callable[[], float] = time.time,
                  tz: Optional[_dt.tzinfo] = None, turn_state: Optional[Callable[[Any, float], str]] = None,
                  effect_ledger_on: Optional[Callable[[], Optional[bool]]] = None,
-                 nonce: Optional[Callable[[], str]] = None) -> None:
+                 nonce: Optional[Callable[[], str]] = None, backup_dir: Optional[str] = None,
+                 interpreter: Optional[str] = None) -> None:
         self.paths = SchedulerPaths(root)
         self._registry = registry          # a registry object, or a zero-arg callable returning one
         self._clock = clock
@@ -76,6 +78,12 @@ class Scheduler:
         self._nonce = nonce or (lambda: secrets.token_hex(3))
         self._tick_lock = threading.Lock()
         self.ticks = 0
+        #-*: the Backup plug-in's folder, the interpreter, and the children this process started
+        self._backup_dir = backup_dir
+        self._interpreter = interpreter
+        self.backup_threads: List[threading.Thread] = []
+        self._backup_results: Dict[str, int] = {}
+        self._backup_live: set = set()
 
     # ------------------------------------------------------------------ helpers
     def _reg(self) -> Any:
@@ -84,6 +92,9 @@ class Scheduler:
 
     def now(self) -> float:
         return float(self._clock())
+
+    def _plugin_dir(self) -> str:
+        return _bkp.plugin_dir(self._backup_dir)
 
     def tz(self) -> _dt.tzinfo:
         return self._tz or _schedule.local_tz()
@@ -267,12 +278,18 @@ class Scheduler:
             else:
                 nf = _schedule.next_fires(trig, now, 1, tz=self.tz(), anchor=now)
                 first = nf[0] if nf else None
+            pin = {"schema_version": V.SCHEMA_VERSION, "id": job_id, "definition_sha256": _model.definition_sha256(defn),
+                   "confirmed_at": _iso(now), "presence": ev}
+            if defn["kind"] == "backup":        # the second pin: backup.py and this pair's entry + never_backup
+                try:
+                    pin["pins"] = _bkp.compute_pins(self._plugin_dir(), defn["action"]["pair"])
+                except _bkp.PinError as exc:
+                    self._audit("confirm", job_id, actor, False, "refused", {"reason": "pins: " + str(exc)[:200]})
+                    return {"ok": False, "error": f"NOT confirmed: the backup plug-in cannot be pinned ({exc})"}
             job = dict(defn)
             job.update({"enabled": True, "confirmed_at": _iso(now), "confirmed_by": actor})
             _store.write_json(self.paths.job(job_id), job)
-            _store.write_json(self.paths.pin(job_id), {"schema_version": V.SCHEMA_VERSION, "id": job_id,
-                                                       "definition_sha256": _model.definition_sha256(defn),
-                                                       "confirmed_at": _iso(now), "presence": ev})
+            _store.write_json(self.paths.pin(job_id), pin)
             self._save_state(job_id, {"anchor": now, "next_due": first, "done": False, "active": None})
             _store.remove_quiet(self.paths.proposal(job_id))
             self._audit("confirm", job_id, actor, False, "ok", {"effect": "confirmed", "presence": ev,
@@ -287,8 +304,11 @@ class Scheduler:
         if not row:
             return f"confirm the scheduled job {job_id}"
         d = row["definition"]
-        first = " ".join(d["action"]["text"].split())[:40]
         verb = "remove" if row.get("removal") else "confirm"
+        if d.get("kind") == "backup":
+            return (f"{verb} the scheduled backup job {job_id}: {_schedule.describe(d['trigger'])}; pair {d['action']['pair']}: "
+                    f"{_bkp.describe_pair(self._plugin_dir(), d['action']['pair'])}")
+        first = " ".join(d["action"]["text"].split())[:40]
         return f"{verb} the scheduled job {job_id}: {_schedule.describe(d['trigger'])}; \"{first}\""
 
     def _revalidate(self, prop: Dict[str, Any], now: float, file_id: str) -> Optional[str]:
@@ -314,6 +334,9 @@ class Scheduler:
             return "malformed action"
         args = {"job_id": d.get("id"), "title": d.get("title"), "trigger": d.get("trigger"), "kind": d.get("kind", "general"),
                 "action": dict(act)}
+        if args["kind"] == "backup":
+            args.pop("action")
+            args["pair"] = act.get("pair")
         try:
             norm = _model.validate_proposal(args, proposer=proposer, verified=True, now=now,
                                             active_counts=self._active_counts(d.get("id")),
@@ -402,6 +425,7 @@ class Scheduler:
                  ("text", old["action"].get("text"), new["action"].get("text")),
                  ("target", old["action"].get("target_instance_id"), new["action"].get("target_instance_id")),
                  ("kind", old.get("kind"), new.get("kind")),
+                 ("pair", old["action"].get("pair"), new["action"].get("pair")),
                  ("owner", old.get("owner"), new.get("owner"))]
         out = [{"field": f, "old": o, "new": n} for f, o, n in pairs if o != n]
         if old["trigger"] != new["trigger"] and not any(c["field"] == "schedule" for c in out):
@@ -411,11 +435,16 @@ class Scheduler:
 
     def _pending_row(self, p: Dict[str, Any]) -> Dict[str, Any]:
         d = p["definition"]
+        if d.get("kind") == "backup":
+            pair = d["action"]["pair"]
+            what = f"Runs the Backup plug-in for pair {pair}: {_bkp.describe_pair(self._plugin_dir(), pair)}. Pinned: backup.py, this pair's entry and the file's top-level lists (never_backup and the split names)."
+        else:
+            what = d["action"]["text"]
         return {"changes": self._changes(p), "removes": bool(p.get("removal")), "id": p["id"], "title": d["title"], "owner": d["owner"], "kind": "removal" if p.get("removal") else
                 ("change" if p.get("change_of_confirmed") else "new"), "proposed_by": p.get("proposer"),
                 "proposed_by_verified": bool(p.get("proposer_verified")), "proposed_at": p.get("proposed_at"),
                 "schedule": _schedule.describe(d["trigger"]), "target": d["action"].get("target_instance_id"),
-                "text": d["action"]["text"], "digest": _store.sha256_hex(_store.canonical(p))}
+                "text": what, "digest": _store.sha256_hex(_store.canonical(p))}
 
     def _pin_ok(self, job: Dict[str, Any]) -> Tuple[bool, str]:
         try:
@@ -426,6 +455,10 @@ class Scheduler:
             return False, "no pin"
         if pin.get("definition_sha256") != _model.definition_sha256(job):
             return False, V.JOB_CHANGED
+        if job.get("kind") == "backup":          # recomputed at every look, so at every spawn
+            bad = _bkp.pins_mismatch(self._plugin_dir(), job["action"]["pair"], pin.get("pins"))
+            if bad:
+                return False, bad
         return True, ""
 
     def _last_run(self, job_id: str) -> Optional[Dict[str, Any]]:
@@ -453,6 +486,8 @@ class Scheduler:
                 result, shown = "refused", f"refused ({why})"
             elif last:
                 result, shown = last.get("result"), last.get("outcome") or last.get("result")
+                if last.get("plugin_state") == "in-progress":
+                    shown = "OK (in progress)"
             elif not job.get("enabled"):
                 result, shown = "paused", "paused"
             else:
@@ -492,11 +527,17 @@ class Scheduler:
                           "pin": {"ok": ok, "failed": why, "sha256": _model.definition_sha256(job)}, "next_runs": [_iso(f) for f in fires], "done": bool(st.get("done")),
                           "descriptor": "Types this note into the owner's own running session at the set time. It "
                                         "never launches anything and never runs a command.",
-                          "steps": ["At the scheduled time the scheduler sends one labelled line to the session "
+                          "steps": ["At the scheduled time the scheduler starts the Backup plug-in for this pair (python -I -B backup.py run "
+                                    "--pair NAME) after checking the pins on backup.py and the pair's entry.",
+                                    "A run that ends 'in progress' continues at the next slot; a failure is shown with the end of the "
+                                    "plug-in's log."] if job["kind"] == "backup" else ["At the scheduled time the scheduler sends one labelled line to the session "
                                     f"{job['action']['target_instance_id']!r} through the harness injection gate.",
                                     "If the operator's line is partly typed or a dialog is open, the harness holds it "
                                     "and releases it when the line is clear.",
                                     "The receipt records SENT, then DELIVERED only when the session's injection log shows it."]}
+            if job["kind"] == "backup":
+                out["job"]["descriptor"] = ("Starts the Backup plug-in for one named pair at the set time. It runs that one "
+                                            "program with a fixed command line and nothing else.")
             out["runs"] = self.run_log(job_id=job_id, limit=20)["runs"]
         return out
 
@@ -574,6 +615,10 @@ class Scheduler:
         if not job:
             return
         st = self._state(jid)
+        if job.get("kind") == "backup":          #-*: its own small path; the inject machinery below is not touched
+            self._tick_backup(job, st, now)
+            self._save_state(jid, st)
+            return
         st.setdefault("tracking", [])
         if st["tracking"]:                       # runs already SENT keep being tracked whatever the next slot does
             self._poll_tracking(job, st, now)
@@ -597,6 +642,135 @@ class Scheduler:
         if nd is not None and now >= nd:
             self._begin_slot(job, st, now)
             self._save_state(jid, st)
+
+    # ------------------------------------------------------------------ the backup job kind (-*)
+    def _tick_backup(self, job: Dict[str, Any], st: Dict[str, Any], now: float) -> None:
+        if st.get("backup"):
+            self._poll_backup(job, st, now)
+        if not job.get("enabled") or st.get("done"):
+            return
+        nd = st.get("next_due")
+        if nd is None or now < nd:
+            return
+        ok, why = self._pin_ok(job)              # the pins are recomputed here, at every spawn
+        if not ok:
+            self._refuse(job, st, now, why)
+            self._backup_alert(job, st, now, "refused", why)
+            return
+        self._begin_backup_slot(job, st, now)
+
+    def _begin_backup_slot(self, job: Dict[str, Any], st: Dict[str, Any], now: float) -> None:
+        trig, slot = job["trigger"], float(st["next_due"])
+        late = now - slot
+        nxt = _schedule.next_fires(trig, now, 1, tz=self.tz(), anchor=st.get("anchor") or slot)
+        st["next_due"] = nxt[0] if nxt else None
+        if st.get("backup"):                     # our own child of an earlier slot still runs: this slot is skipped
+            self._finish_nofire(job, now, slot, V.T_SCHEDULED, V.SKIPPED, V.STILL_RUNNING, flagged=True,
+                                extra={"note": "the previous backup run is still running"})
+            self._backup_alert(job, st, now, "skipped", "the previous run is still running")
+            return
+        if late > LIMITS["miss_grace_s"]:
+            missed = 1 + len([f for f in _schedule.next_fires(trig, slot, 200, tz=self.tz(), anchor=st.get("anchor") or slot)
+                              if f < now])
+            self._finish_nofire(job, now, slot, V.T_SCHEDULED, V.MISSED, V.MISSED_SLOT, flagged=True,
+                                extra={"missed_slots": missed, "late_s": int(late),
+                                       "note": "a missed backup runs once to catch up"})
+            self._backup_alert(job, st, now, "missed", f"{missed} scheduled run(s) were missed; one catch-up run starts")
+            self._start_backup(job, st, now, slot, V.T_CATCH_UP)
+        else:
+            self._start_backup(job, st, now, slot, V.T_SCHEDULED)
+
+    def _start_backup(self, job: Dict[str, Any], st: Dict[str, Any], now: float, slot: float, trigger: str) -> None:
+        run_id = _store.new_run_id(now, self._nonce())
+        pair = job["action"]["pair"]
+        os.makedirs(self.paths.run_dir(job["id"]), mode=0o700, exist_ok=True)
+        log = os.path.join(self.paths.run_dir(job["id"]), run_id + ".log")
+        try:
+            proc = _bkp.start_child(self._interpreter or _bkp.default_interpreter(), self._plugin_dir(), pair, log)
+        except (_bkp.SpawnRefused, OSError) as exc:
+            self._record(job, run_id, "refused", now, trigger=trigger, slot_utc=_iso(slot), result=V.FAIL, outcome=V.ERROR,
+                         reason="refused(spawn)", flagged=True, note=str(exc)[:300], started=_iso(now), ended=_iso(now))
+            self._backup_alert(job, st, now, "refused", "could not start: " + str(exc))
+            return
+        run = {"run_id": run_id, "slot": slot, "trigger": trigger, "started": now, "pid": proc.pid, "log": log}
+        st["backup"] = run
+        self._backup_live.add(run_id)
+
+        def _reap() -> None:
+            self._backup_results[run_id] = proc.wait()
+
+        t = threading.Thread(target=_reap, name=f"gm-backup-{job['id']}", daemon=True)
+        t.start()
+        self.backup_threads.append(t)
+        self._record(job, run_id, "started", now, trigger=trigger, slot_utc=_iso(slot), result=V.WAITING, outcome=None,
+                     reason="running", flagged=False, started=_iso(now))
+
+    def _poll_backup(self, job: Dict[str, Any], st: Dict[str, Any], now: float) -> None:
+        b = st["backup"]
+        rid = b["run_id"]
+        if rid in self._backup_results:
+            rc = self._backup_results.pop(rid)
+            self._backup_live.discard(rid)
+            self._finish_backup(job, st, now, b, rc)
+        elif rid not in self._backup_live:       # opened by a web job that is gone: close it, outcome unknown
+            self._close_orphan_backup(job, st, now, b)
+
+    def _finish_backup(self, job: Dict[str, Any], st: Dict[str, Any], now: float, b: Dict[str, Any], rc: int) -> None:
+        """Success is the exit code alone (0 done, 4 in progress); 3 is skipped; anything else is a failure."""
+        common = dict(trigger=b["trigger"], slot_utc=_iso(b["slot"]), exit_code=rc, started=_iso(b["started"]), ended=_iso(now))
+        st["backup"] = None
+        if rc in (_bkp.EXIT_DONE, _bkp.EXIT_IN_PROGRESS):
+            state = "done" if rc == _bkp.EXIT_DONE else "in-progress"
+            self._record(job, b["run_id"], "finished", now, result=V.OK, outcome=None, flagged=False, plugin_state=state,
+                         reason=f"the plug-in exited {rc} ({state})", **common)
+            st["alert_latch"] = False            # a run ending OK or in progress clears the latch
+            return
+        tail = _bkp.log_tail(b["log"])
+        if rc == _bkp.EXIT_RUNNING:
+            self._record(job, b["run_id"], "skipped", now, result=V.SKIPPED, outcome=None, reason=V.STILL_RUNNING,
+                         flagged=True, log_tail=tail, **common)
+            self._backup_alert(job, st, now, "skipped", "the plug-in reports a run already in progress", tail)
+            return
+        why = "plugin-refused" if rc == _bkp.EXIT_REFUSED else f"exit-{rc}"
+        self._record(job, b["run_id"], "failed", now, result=V.FAIL, outcome=V.ERROR, reason=why, flagged=True,
+                     log_tail=tail, **common)
+        self._backup_alert(job, st, now, "refused" if rc == _bkp.EXIT_REFUSED else "failed", f"the plug-in exited {rc}", tail)
+
+    def _close_orphan_backup(self, job: Dict[str, Any], st: Dict[str, Any], now: float, b: Dict[str, Any]) -> None:
+        """at web-job start an open run is closed as outcome unknown, reading the status file once."""
+        stat = _bkp.read_status(self._plugin_dir(), job["action"]["pair"]) or {}
+        state = stat.get("state")
+        st["backup"] = None
+        common = dict(trigger=b["trigger"], slot_utc=_iso(b["slot"]), started=_iso(b["started"]), ended=_iso(now),
+                      reason="web-job-restarted", note="outcome unknown, web job restarted")
+        died = state == "running" and not _bkp.lock_held(self._plugin_dir(), job["action"]["pair"])   # a killed run leaves 'running'
+        if state == "failed" or died:
+            self._record(job, b["run_id"], "failed", now, result=V.FAIL, outcome=V.ERROR, flagged=True, **common)
+            self._backup_alert(job, st, now, "failed", "outcome unknown, web job restarted; " +
+                               ("the status file says running and no run holds the lock: the run died" if died else "the status file says failed"))
+        else:
+            self._record(job, b["run_id"], "closed", now, result=V.OK_UNVERIFIED, outcome=None, flagged=False,
+                         plugin_state=state if state in ("done", "in-progress") else None, **common)
+
+    def _backup_alert(self, job: Dict[str, Any], st: Dict[str, Any], now: float, event: str, detail: str,
+                      tail: Optional[List[str]] = None) -> None:
+        """One dashboard alert per job until it next succeeds (the latch lives in the job's state). source 'backup' is
+        exempt from the alerts flag (alerts.ALERTS_OFF_EXEMPT_SOURCES); dashboard only, never a macOS notification."""
+        if st.get("alert_latch"):
+            return
+        try:
+            from .. import alerts as _alerts
+            from ..appshost.redact import redact_line
+
+            body = redact_line(detail) + ("\n" + "\n".join(tail[-5:]) if tail else "")
+            # the key carries the moment the latch is set, so notify's 600 s dedupe cannot hide a new failure; the latch is
+            # set only when the alert was raised (notify returns ok False for an error or a rate limit, it does not raise)
+            res = _alerts.notify("backup", "error", f"Backup {job['action']['pair']}: {event}", body, key=f"{job['id']}:{int(now)}",
+                                 store=_alerts.AlertStore(_alerts.default_dir(os.path.dirname(self.paths.root))), macos=False, now=now)
+            if isinstance(res, dict) and res.get("ok"):
+                st["alert_latch"] = True
+        except Exception as exc:  # noqa: BLE001 - the Run Log entry stands whatever the alert service does
+            sys.stderr.write(f"[scheduler] backup alert failed: {type(exc).__name__}: {exc}\n")
 
     # -- slot classification
     def _begin_slot(self, job: Dict[str, Any], st: Dict[str, Any], now: float) -> None:
@@ -641,7 +815,8 @@ class Scheduler:
         _store.write_json(path, rec)
         line = {k: rec.get(k) for k in ("run_id", "job_id", "owner", "target", "trigger", "slot_utc", "result", "outcome",
                                         "reason", "flagged", "definition_sha256", "frame_trigger", "content_sha256",
-                                        "mid_turn", "late_s", "missed_slots", "note", "effect", "delivery") if k in rec}
+                                        "mid_turn", "late_s", "missed_slots", "note", "effect", "delivery", "exit_code",
+                                        "plugin_state") if k in rec}
         line.update({"event": event, "ts": _iso(now)})
         _store.append_chained(self.paths.run_chain(jid), line)
         return rec

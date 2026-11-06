@@ -94,14 +94,31 @@ class DsdRollbackIncomplete(DsdMintRefused):
     that may still be in it. A subclass of :class:`DsdMintRefused` so the controller
     reports it as ``ok=False`` rather than a 500."""
 
-    def __init__(self, node_id: str, reason: str, remaining: List[str]) -> None:
+    def __init__(self, node_id: str, reason: str, remaining: List[str],
+                 why: str = "the corpus was changed concurrently, so the rollback kept that "
+                            "change instead of overwriting it") -> None:
         super().__init__(node_id, reason)
         self.remaining = list(remaining)
         self.args = (
-            f"DSD answer PARTIALLY saved: writing {node_id} failed ({reason}) and the "
-            f"corpus was changed concurrently, so the rollback kept that change "
-            f"instead of overwriting it. Possibly still present: "
-            f"{', '.join(self.remaining) or '(none)'}",)
+            f"DSD answer PARTIALLY saved (may be partly saved): writing {node_id} failed ({reason}) "
+            f"and {why}. Possibly still present: "
+            f"{', '.join(self.remaining) or '(none)'}. Retrying is safe: a retry skips what is "
+            f"already stored.",)
+
+
+class DsdAnswerDiffers(DsdMintRefused):
+    """A re-save of a DSD whose node is already in the corpus, but with a DIFFERENT answer
+    (chosen option or comment). The earlier answer stands and nothing was written; the edit is
+    refused rather than reported saved. Subclass of :class:`DsdMintRefused` so the controller
+    returns ``ok=False`` with this message."""
+
+    def __init__(self, node_id: str, keys: List[str]) -> None:
+        super().__init__(node_id, "answer differs from the one already saved")
+        self.keys = list(keys)
+        self.args = (
+            f"This edited answer was NOT saved: an earlier answer to this DSD is already saved and "
+            f"stands ({node_id}: {', '.join(self.keys)} differ). Nothing was changed. To change a "
+            f"saved answer, ask the agent in its session or file a new DSD.",)
 
 
 def corpus_lock_path(corpus_path: str) -> str:

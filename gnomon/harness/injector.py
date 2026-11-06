@@ -84,7 +84,7 @@ def submit_writes(raw: bytes, limit: Optional[int], *, pad_trailing_backslash: b
     from here: the Injector (``inject_line`` and ``compact``) and the tap's ``\\command``
     fall-through. The caller writes them in order, with its beats between them; the CR is
     always the LAST element, and nothing else in the package builds a line + CR
-    (``tests/test_x43_operator_messages.py`` scans for it).
+    (``(test not in this release)`` scans for it).
 
     Tiers (long-line rule ON, ``limit`` not None; ``cr_always_separate=False``):
 
@@ -218,6 +218,7 @@ class Injector:
         trigger: Optional[str] = None,
         target: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
+        line_takeover: bool = False,
     ) -> Outcome:
         """Type ``text`` as one submitted line, per the exact phase sequence.
 
@@ -241,6 +242,14 @@ class Injector:
         the writer the phases are written only on ALLOW/MODIFY; the returned
         :class:`~gnomon.harness.hooks.Outcome` says what happened.
         """
+        if line_takeover and source == SOURCE_SELF_VERB:
+            # the agent's own /exit over a line whose text the compact gate already SAVED. The same call-path
+            # capability as the D50 takeover compact (:meth:`compact`), set here so this module stays its ONE call site (g79
+            # exemption list); never a field a frame can carry, and a command that meets an open dialog is DROPPED, not queued.
+            from .hooks import LINE_TAKEOVER_CAP, LINE_TAKEOVER_CAP_KEY
+
+            meta = dict(meta or {})
+            meta[LINE_TAKEOVER_CAP_KEY] = LINE_TAKEOVER_CAP
         _line = None
         if self._presence is not None and source in self._presence[1]:
             try:

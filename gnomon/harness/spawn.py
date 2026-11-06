@@ -199,7 +199,7 @@ _ESCALATION_FLAGS = frozenset({
 #: (--model, --effort, --name, --verbose, --debug) plus what the tree ACTUALLY
 #: relies on — the transcript planner's session-selection flags (transcript.py
 #: CONTINUE_RESUME_FLAGS / FORK_SESSION_FLAG / an operator --session-id; exercised
-#: by tests/test_transcript_persistence.py + test_resume_mode.py). A scan of the 9
+#: by (test not in this release) + (test not in this release)). A scan of the 9
 #: real ~/gnomon-data/agents/*/profile.json (none set extra_args) and every
 #: historical ~/gnomon-data/sessions/*/.claude/launch.json (only ``--model haiku``)
 #: found nothing else. Everything else is refused, with this list in the message.

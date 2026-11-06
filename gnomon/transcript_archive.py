@@ -7,12 +7,17 @@ diagnosis) and (an agent-def A/B review) need that record retained and
 retrievable, so this archive is the durable copy.
 
 ⚠ PRIVACY / STORAGE TIER. Transcripts contain the operator's words and the agents'
-reasoning verbatim. The default archive root, ``~/gnomon-data/transcript-archive``,
-is on the data-root tier — the existing tier for session
-data, accepted for this content by the operator (2026-09-29) because it gives
-durability. A sync service on that tier may copy it off this machine; nothing in
-this module transmits content anywhere else (no network, no telemetry). Files
-are written 0600 and directories 0700. Point ``--archive-root`` (or
+reasoning verbatim. The default archive root, ``<data root>/transcript-archive``,
+is under the data root (a folder under the home directory, renamed at the data-root migration) — the existing tier for session data, accepted for
+this content by the operator (2026-09-29). Its durability is the backup job for the
+(see BREAK-GLASS), not this module.
+
+
+Where the content leaves this machine: only through whatever syncs or backs up
+the data root, because these files sit inside it. If the data root sits inside a cloud-synced folder, that sync carries them; the
+durability then rests on the data root's own
+backup job (see BREAK-GLASS). This module itself transmits nothing: no network,
+no telemetry. Files are written 0600 and directories 0700. Point ``--archive-root`` (or
 ``GNOMON_TRANSCRIPT_ARCHIVE_ROOT``) elsewhere to change the tier.
 
 Discovery (never guess): for every session dir under the roots

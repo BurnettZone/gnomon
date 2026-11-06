@@ -108,6 +108,31 @@ OSASCRIPT_TIMEOUT_S = 5.0
 
 RATE_NOTICE_SOURCE = "gnomon-alerts"
 
+#: The operator chose that the config watcher's alert is shown even while the alerts flag is off (for that one alert source
+#: only), and that source ``backup`` is shown too (dashboard only, no macOS notification).
+#: The sources that may raise, and be shown,
+#: while the ``alerts`` flag is OFF. EXACTLY these two, matched on the whole string: a prefix, a case variant or an ``agent:`` source never matches. An agent cannot reach this source, because
+#: the agent verb always raises as ``agent:<id>``. Adding a source here is the operator's call (checklist g2), not a build decision.
+ALERTS_OFF_EXEMPT_SOURCES = frozenset({"config-watch", "backup"})
+
+
+def raises_while_alerts_off(source: Any) -> bool:
+    """True only for a source in :data:`ALERTS_OFF_EXEMPT_SOURCES` (exact match, no cleaning, no prefix)."""
+    return isinstance(source, str) and source in ALERTS_OFF_EXEMPT_SOURCES
+
+
+def producer_may_raise(source: Any, alerts_on: Any) -> bool:
+    """May ``source`` raise an alert now? An exempt source always may. Any other source may only while the ``alerts`` flag is ON.
+    ``alerts_on`` is a bool or a zero-argument callable returning one; it is NOT consulted for an exempt source (a detector of loss
+    does not read, from the store it watches, the flag its alert depends on: checklist g150). A flag that cannot be read counts
+    as ON, as every other producer treats it. Never raises."""
+    if raises_while_alerts_off(source):
+        return True
+    try:
+        return bool(alerts_on() if callable(alerts_on) else alerts_on)
+    except Exception:  # noqa: BLE001
+        return True
+
 #: a link is a dashboard TAB id (for example ``dsd``) and nothing else: no URL, no path, no scheme
 LINK_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 _SOURCE_BAD_RE = re.compile(r"[^A-Za-z0-9._:@/-]")
@@ -170,9 +195,11 @@ def default_dir(runtime_root: Optional[str] = None) -> str:
     if env:
         return os.path.abspath(os.path.expanduser(env))
     if not runtime_root:
-        from .config import DEFAULT_RUNTIME_ROOT
+        # the data root through the roots resolver (the sibling ``operator_messages.default_dir`` does the same); the legacy default
+        # applies only while no roots file is in play, so the value is unchanged under today's roots
+        from .config import runtime_root_default
 
-        runtime_root = DEFAULT_RUNTIME_ROOT
+        runtime_root = runtime_root_default()
     return os.path.join(os.path.abspath(os.path.expanduser(runtime_root)), SUBDIR)
 
 
@@ -360,6 +387,28 @@ class AlertStore:
                 and isinstance(r.get("ts"), (int, float)) and now - r["ts"] <= ACTIVE_MAX_AGE_S]
         live.sort(key=lambda r: (r["ts"], r["id"]), reverse=True)
         return [public_view(r) for r in live[:ACTIVE_LIMIT]]
+
+    def active_exempt(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Undismissed alerts of the :data:`ALERTS_OFF_EXEMPT_SOURCES`, newest first: what the page shows while the ``alerts`` flag is
+        OFF. READ-ONLY and lock-free (it creates no directory and no lock file, so an OFF machine with no such alert is untouched);
+        a racy snapshot is fine for a display. Raises AlertStoreError for a non-regular store file, like :meth:`active`."""
+        now = time.time() if now is None else now
+        recs, gone = self._records(), self._dismissed_ids()
+        live = [r for r in recs if raises_while_alerts_off(r.get("source")) and isinstance(r.get("id"), str)
+                and r["id"] not in gone and isinstance(r.get("ts"), (int, float)) and now - r["ts"] <= ACTIVE_MAX_AGE_S]
+        live.sort(key=lambda r: (r["ts"], r["id"]), reverse=True)
+        return [public_view(r) for r in live[:ACTIVE_LIMIT]]
+
+    def dismiss_exempt(self, alert_ids: Sequence[str], now: Optional[float] = None) -> int:
+        """Dismiss, while the ``alerts`` flag is OFF, only the ids that name an active alert of an exempt source; anything else is
+        ignored. Returns how many were dismissed."""
+        want = {i for i in alert_ids if isinstance(i, str)}
+        if not want:
+            return 0
+        ok = {a["id"] for a in self.active_exempt(now)} & want
+        if not ok:
+            return 0
+        return self.dismiss_all(sorted(ok), now)
 
     # -- writes --
 

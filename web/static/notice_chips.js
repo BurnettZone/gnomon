@@ -14,7 +14,7 @@
  * with textContent only (no innerHTML with data).
  *
  * UMD: window.GmNoticeChips in the browser, module.exports under node
- * (tests/test_rm4d_x2_notice_display.py).
+ * ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

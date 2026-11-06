@@ -23,13 +23,14 @@ PLAN_USAGE_HIGH = "plan-usage-high"
 PLAN_USAGE_UNKNOWN = "plan-usage-unknown"
 ONE_SHOT_TOO_LATE = "one-shot-too-late"
 MISSED_SLOT = "missed-slot"
+STILL_RUNNING = "still-running"      # a backup slot that arrives while the plug-in's previous run holds its lock (exit 3)
 JOB_CHANGED = "job-changed"
-SKIP_REASONS = (TARGET_NOT_LIVE, TARGET_COMPACTING, TARGET_LOG_UNREADABLE, PLAN_USAGE_HIGH, PLAN_USAGE_UNKNOWN)
+SKIP_REASONS = (TARGET_NOT_LIVE, TARGET_COMPACTING, TARGET_LOG_UNREADABLE, PLAN_USAGE_HIGH, PLAN_USAGE_UNKNOWN, STILL_RUNNING)
 MISS_REASONS = (ONE_SHOT_TOO_LATE, MISSED_SLOT)
 
 # triggers recorded in a receipt
-T_SCHEDULED, T_ONE_SHOT, T_ONE_SHOT_LATE = "scheduled", "one-shot", "one-shot-late"
-TRIGGERS = (T_SCHEDULED, T_ONE_SHOT, T_ONE_SHOT_LATE)
+T_SCHEDULED, T_ONE_SHOT, T_ONE_SHOT_LATE, T_CATCH_UP = "scheduled", "one-shot", "one-shot-late", "catch-up"
+TRIGGERS = (T_SCHEDULED, T_ONE_SHOT, T_ONE_SHOT_LATE, T_CATCH_UP)
 
 # the Run Log filter vocabulary is derived from these, never typed a second time
 RUN_LOG_RESULT_FILTER = RESULTS

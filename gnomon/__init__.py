@@ -9,4 +9,4 @@ Slices shipped:
   (``gnomon.hub``). NO GUI — the CustomTkinter app is slice 2b.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.4.0"

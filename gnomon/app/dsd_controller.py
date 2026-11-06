@@ -21,6 +21,7 @@ forward item 2), never shown as an empty form.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -34,13 +35,16 @@ from ..dsd import (
 )
 from ..dsd import documents as dsd_documents
 from ..dsd.inbox import DsdInbox, DsdInboxRecord
-from ..dsd.inbox import STATUS_REPLACED, STATUS_SUPERSEDED, STATUS_UNFINISHED, STATUS_WITHDRAWN
+from ..dsd.inbox import STATUS_PENDING, STATUS_REPLACED, STATUS_SUPERSEDED, STATUS_UNFINISHED, STATUS_WITHDRAWN
 from ..dsd.sections import answer_time, is_excluded_status
-from ..dsd.persist import DsdMintRefused
+from ..dsd.persist import DsdAnswerDiffers, DsdMintRefused, DsdRollbackIncomplete
+from ..dsd.persist import root_node_id as _root_node_id
 from ..dsd.live import DsdCorpusError, LiveDaemonStatus, check_live_status, default_corpus_id
 from ..dsd.roundtrip import DsdRoundTrip
 from ..dsd.writer import WriterStatus, writer_status
 from ..dsd.model import _YOURCALL_RE, _COMMENTS_RE, _strip_md
+
+_log = logging.getLogger(__name__)
 
 
 def _mark_view(rec: Any) -> Dict[str, Any]:
@@ -227,6 +231,30 @@ class SubmitResult:
     #: D15 amendment: the answer notice was durably queued for the agent.
     notice_queued: bool = False
     instance_id: str = ""
+    #: Is the answer in the graph? "yes" | "no" | "unknown" (additive; "" = not said, e.g. another round-trip).
+    #: The browser heads a failure message from it ("Saved, but not finished:" / "Not saved:" / "May be partly saved:").
+    saved: str = ""
+    #: A short note on an ok:true save ("" normally), e.g. the post-save live check could not run.
+    note: str = ""
+    #: True only when an edited re-save was refused AND the pending record was completed from the saved answer
+    #: (the record is now answered; the page must not invite a retry).
+    finished: bool = False
+
+
+def _answer_failure_message(exc: Exception, stage: Optional[str]) -> str:
+    """The operator-facing text for a non-mint exception on the answer path. It claims only what the
+    stage tag proves: 'before-write' = nothing reached any file; 'minted' = the nodes are in the graph;
+    anything else (the write was entered, or the stage is unknown) = possibly partly saved."""
+    what = f"{type(exc).__name__}: {str(exc)[:300]}"
+    if stage == "before-write":
+        return (f"DSD answer not saved ({what}). It failed before anything was written; "
+                f"the answer is still pending and retrying is safe.")
+    if stage == "minted":
+        return (f"Your answer has been written to the answers file, but finishing the save failed ({what}); "
+                f"the record still shows pending. Retrying is safe: saving the same answer again "
+                f"changes nothing and completes the record.")
+    return (f"DSD answer may be partly saved ({what}). The write did not complete; "
+            f"retrying is safe (a retry skips whatever is already stored).")
 
 
 # ── the controller ──────────────────────────────────────────────────────────
@@ -356,11 +384,11 @@ class DsdTabController:
         to answered with a POINTER to the minted root (D13)."""
         view = self.present(dsd_id, with_documents=False)
         if not view.ok or view.form is None:
-            return SubmitResult(ok=False, message=view.message, dsd_id=dsd_id)
+            return SubmitResult(ok=False, message=view.message, dsd_id=dsd_id, saved="no")
 
         answers = view.form.build_answers(selections)
         if not answers:
-            return SubmitResult(ok=False, dsd_id=dsd_id,
+            return SubmitResult(ok=False, dsd_id=dsd_id, saved="no",
                                 message="no decisions answered — nothing to save")
 
         rec = self._inbox.read(dsd_id)
@@ -385,14 +413,31 @@ class DsdTabController:
                                   **({"submit_evidence": submit_evidence} if submit_evidence else {}))
         except DsdCorpusError as e:
             # g70: a refused dsd-corpus.json closes the SAVE (nothing minted, the record stays pending), not the handler
-            return SubmitResult(ok=False, message=f"REFUSED: {e}", dsd_id=dsd_id, writer=ws)
+            return SubmitResult(ok=False, message=f"REFUSED: {e}", dsd_id=dsd_id, writer=ws, saved="no")
+        except DsdAnswerDiffers as e:
+            return self._answer_differs(dsd_id, rec, pres, view, ws, e)
         except DsdMintRefused as e:
             # X20b: the typed gate refused the mint (nothing written). Show the operator
-            # the reason instead of letting it become a 500.
-            return SubmitResult(ok=False, message=str(e), dsd_id=dsd_id, writer=ws)
+            # the reason instead of letting it become a 500. A DsdRollbackIncomplete is the double fault
+            # (a write failed AND the rollback could not complete): it is logged with its traceback (no answer text
+            # is in any message) and is "unknown", not "no".
+            if isinstance(e, DsdRollbackIncomplete):
+                _log.error("DSD %s: write failed and the rollback could not complete (%s)", dsd_id, e.reason, exc_info=True)
+            return SubmitResult(ok=False, message=str(e), dsd_id=dsd_id, writer=ws,
+                                saved="unknown" if isinstance(e, DsdRollbackIncomplete) else "no")
+        except Exception as e:  # noqa: BLE001 -- NOT BaseException: Ctrl-C / SystemExit still propagate
+            # Any other failure on the answer path (an OSError from the corpus, a writer or
+            # engine bug) must not become a bare HTTP 500: his typed answer lives only in the
+            # browser draft until it is minted. The message claims ONLY what the stage tag on the
+            # exception (DsdRoundTrip.answer) says is known; an untagged exception (another
+            # round-trip, e.g. the engine adapter's) is "unknown" and gets the conservative text.
+            _log.exception("DSD answer for %s failed on the answer path (record stays pending)", dsd_id)
+            stage = getattr(e, "gnomon_stage", None)
+            return SubmitResult(ok=False, dsd_id=dsd_id, writer=ws, message=_answer_failure_message(e, stage),
+                                saved={"before-write": "no", "minted": "yes"}.get(stage, "unknown"))
 
         if out.gate_failures:
-            return SubmitResult(ok=False, message=out.message, dsd_id=dsd_id,
+            return SubmitResult(ok=False, message=out.message, dsd_id=dsd_id, saved="no",
                                 gate_failures=list(out.gate_failures), writer=ws)
 
         # persist landed (minted) even if inject failed soft; record the pointer.
@@ -400,19 +445,43 @@ class DsdTabController:
         # an answer for an agent not launched by Gnomon flips to answered and
         # reports success — never a false "Save refused" when the nodes were minted.
         if out.minted_node_ids:
-            self._inbox.mark_answered(
-                dsd_id, out.root_node_id,
-                answer_summary=_answer_summary(view.form, answers),
-                written_markdown=out.written_text,
-                # comment-fidelity (1): the comment EXACTLY as submitted, line breaks and all.
-                answer_comments={k: a.comment for k, a in answers.items() if (a.comment or "").strip()})
+            try:
+                self._inbox.mark_answered(
+                    dsd_id, out.root_node_id,
+                    answer_summary=_answer_summary(view.form, answers),
+                    written_markdown=out.written_text,
+                    # comment-fidelity (1): the comment EXACTLY as submitted, line breaks and all.
+                    answer_comments={k: a.comment for k, a in answers.items() if (a.comment or "").strip()})
+            except Exception as e:  # noqa: BLE001 -- the nodes ARE minted; never a bare 500 over a record update
+                _log.exception("DSD %s: answer minted (root %s) but mark_answered failed", dsd_id, out.root_node_id)
+                # worded from the real state: handed to a live harness / only queued for later / neither
+                told = ("the notice was sent to the agent's session" if out.injected
+                        else "a notice is queued for the agent" if getattr(out, "notice_queued", False)
+                        else "the agent has not been notified")
+                return SubmitResult(
+                    ok=False, dsd_id=dsd_id, writer=ws, root_node_id=out.root_node_id, saved="yes",
+                    injected=out.injected, notice_queued=bool(getattr(out, "notice_queued", False)),
+                    instance_id=rec.instance_id,
+                    message=(f"Your answer IS saved in the answers file (root {out.root_node_id}) and {told}, but the DSD "
+                             f"record could not be updated ({type(e).__name__}: {str(e)[:200]}), so it still shows "
+                             f"as pending. Retrying is safe: saving the same answer again changes nothing and "
+                             f"completes the record."))
 
         # ⛔ D1 — verify the just-minted root node is actually LIVE-visible through the
         # engine (a genuine post-write check, not a build-time guess). Best-effort:
         # a live-check hiccup must not fail a save that persisted.
         live = None
+        note = ""
         if out.minted_node_ids:
-            live = self._run_live_check(probe_node_id=out.root_node_id)
+            try:
+                live = self._run_live_check(probe_node_id=out.root_node_id)
+            except Exception as e:  # noqa: BLE001 -- see above: it must not fail a save that persisted
+                # State here: minted AND the record is already answered. This is a complete save whose
+                # post-write visibility check could not run, so it stays ok (a retry would find nothing to do).
+                _log.exception("DSD %s: post-save live check raised", dsd_id)
+                live = None
+                note = f"The post-save live check could not run: {type(e).__name__}: {str(e)[:150]}; the answer is saved."
+                out.message = f"{out.message} ({note})"
             if ws is not None:
                 ws.live = live
 
@@ -421,7 +490,38 @@ class DsdTabController:
             root_node_id=out.root_node_id, minted_node_ids=list(out.minted_node_ids),
             injected=out.injected, writer=ws, live=live,
             notice_queued=bool(getattr(out, "notice_queued", False)),
-            instance_id=rec.instance_id)
+            instance_id=rec.instance_id,
+            saved="yes" if out.ok else "unknown", note=note)
+
+    def _answer_differs(self, dsd_id, rec, pres, view, ws, exc) -> "SubmitResult":
+        """An edited re-save whose node is already in the graph with a different answer. The graph's answer
+        stands. If the record is still pending (a minted-stage failure left it so), finish it from what is SAVED
+        (never from the edit), so it stops being pending; if it is already answered, or that cannot be done, this
+        is today's plain refusal."""
+        plain = SubmitResult(ok=False, message=str(exc), dsd_id=dsd_id, writer=ws, saved="no")
+        saved_of = getattr(self._writer, "saved_answers", None)
+        if rec.status != STATUS_PENDING or saved_of is None:
+            return plain
+        try:
+            saved = saved_of(dsd_id)
+            if not saved:
+                return plain
+            answers = {k: DecisionAnswer(labels=[c] if c and c != "(comment only)" else [], comment=cm)
+                       for k, (c, cm) in saved.items()}
+            root = _root_node_id(dsd_id)
+            summary = _answer_summary(view.form, answers)
+            self._inbox.mark_answered(
+                dsd_id, root, answer_summary=summary,
+                written_markdown=pres.presented.doc.render_answers(answers, mark_answered=True),
+                answer_comments={k: a.comment for k, a in answers.items() if (a.comment or "").strip()})
+        except Exception:  # noqa: BLE001 -- fall back to the plain refusal; the graph's answer is untouched
+            _log.exception("DSD %s: could not finish the record from the saved answer", dsd_id)
+            return plain
+        return SubmitResult(
+            ok=False, dsd_id=dsd_id, writer=ws, root_node_id=root, instance_id=rec.instance_id, saved="yes", finished=True,
+            message=(f"Your edit was NOT saved. The earlier answer stands ({summary}) and the record is now marked "
+                     f"answered. To change it, ask the agent in its session or file a new DSD. The agent may not have "
+                     f"been notified: its answer is {root}."))
 
     # -- right pane: BROWSE an answered DSD (read-only) -------------------------
 

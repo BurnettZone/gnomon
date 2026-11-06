@@ -132,6 +132,23 @@ class DsdRoundTrip:
     def answer(self, presented: PresentedDsd, answers: Dict[str, DecisionAnswer],
                *, save: bool = False, mark_answered: bool = True,
                submit_evidence: Optional[str] = None) -> CompleteResult:
+        """Complete the round-trip (see :meth:`_answer`). Any Exception that escapes is tagged with
+        ``gnomon_stage`` -- ``before-write`` / ``writing`` / ``minted`` -- so the caller can say only what is
+        known about what reached the corpus (thread-safe: the tag rides on the exception, not on self)."""
+        stage = ["before-write"]
+        try:
+            return self._answer(presented, answers, save=save, mark_answered=mark_answered,
+                                submit_evidence=submit_evidence, _stage=stage)
+        except Exception as exc:
+            try:
+                exc.gnomon_stage = stage[0]
+            except Exception:  # noqa: BLE001 - an exception that refuses attributes stays untagged (= unknown)
+                pass
+            raise
+
+    def _answer(self, presented: PresentedDsd, answers: Dict[str, DecisionAnswer],
+                *, save: bool, mark_answered: bool, submit_evidence: Optional[str],
+                _stage: List[str]) -> CompleteResult:
         """Complete the round-trip for a presented DSD.
 
         1. FORM gates: single-select-v1 + escape-hatch over each answered decision,
@@ -224,11 +241,13 @@ class DsdRoundTrip:
                 message="REFUSED before save: the comment would not be stored exactly as typed "
                         "(nothing was written; your answers are kept as a draft):\n  - " + "\n  - ".join(fidelity),
                 gate_failures=fidelity)
+        _stage[0] = "writing"          # the first thing that can touch disk (source file when save, else the corpus)
         saved_path = ""
         if save:
             _atomic_write(presented.source_path, written)
             saved_path = presented.source_path
         mint_target = self._writer.mint(nodes)
+        _stage[0] = "minted"
         persisted = bool(nodes)
 
         # (4) the D15-AMENDED notice (operator-approved 2026-09-29): a small actionable

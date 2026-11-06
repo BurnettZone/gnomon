@@ -212,12 +212,36 @@ class OperatorInputTap:
         # D15 fix pass 2: printable text is known to be on the line even though
         # the tap punted (typed/pasted after the punt, or present when it punted).
         self._punt_typed = False
+        # what the tap SAW of a line it can no longer reproduce (the text on the line when it punted, then the
+        # printable keys after). Kept only so a clear can save it best-effort; it is never claimed as the line (``unsent_text``).
+        self._frag = bytearray()
+        self._frag_trunc = False
+
+    #: (F14): the fragment keeps at most this many bytes, the FIRST ones (a paste into a punted line is unbounded).
+    FRAG_MAX_BYTES = 64 * 1024
+
+    def _frag_add(self, data: Any) -> None:
+        room = self.FRAG_MAX_BYTES - len(self._frag)
+        if room <= 0:
+            if data:
+                self._frag_trunc = True
+            return
+        if len(data) > room:
+            self._frag_trunc = True
+            data = bytes(data)[:room]
+        self._frag += data
+
+    @property
+    def fragment_truncated(self) -> bool:
+        """True when :meth:`unsent_fragment` dropped bytes past :data:`FRAG_MAX_BYTES` (the first bytes are kept)."""
+        return bool(self._frag_trunc)
 
     def _punt(self, cause: str) -> None:
         if self._mode != _PUNT:
             self._punt_cause = cause or "unknown"
             if self._line:
                 self._punt_typed = True   # text was on the line when it punted
+                self._frag_add(bytes(self._line))
         self._mode = _PUNT
         self._line.clear()
 
@@ -269,8 +293,42 @@ class OperatorInputTap:
             return bytes(self._line + self._held_ws).decode("utf-8", "replace")
         return None
 
+    def unsent_text_unknown_cause(self) -> Optional[str]:
+        """Why :meth:`unsent_text` returns ``None`` right now (class / codes only, never text), else ``None``.
+ Read by the compact gate's refusal record (``d3-takeover-scope-2026-10-28``) so an
+        ``operator-line-busy`` refusal says which condition kept the D3 takeover from applying."""
+        if self._forced_busy:
+            return f"forced-busy:{self._forced_busy}"
+        if self._replay_inexact:
+            return str(self._replay_inexact)
+        if self._mode == _PUNT:
+            return f"punted:{self._punt_cause or 'unknown'}"
+        if self._mode == _COMMAND:
+            return "command-in-progress"
+        return None
+
+    def unsent_fragment(self) -> str:
+        """what the tap knows of the line when :meth:`unsent_text` cannot vouch for all of it: the text it
+        tracked before the line punted, the printable keys typed or pasted after, a ``\\command`` in progress, any leading
+        whitespace it withheld. A best-effort save, never the line itself (a cursor edit, history recall or a dialog's keys
+        may have changed what the prompt really holds). "" when it knows nothing."""
+        raw = bytearray(self._frag)
+        room = self.FRAG_MAX_BYTES - len(raw)
+        if self._mode == _NORMAL:
+            tail = bytes(self._line)
+        elif self._mode == _WS_PENDING:
+            tail = bytes(self._line + self._held_ws)
+        elif self._mode == _COMMAND:
+            tail = bytes(self._cmd)
+        else:
+            tail = b""
+        if len(tail) > max(room, 0):
+            tail = tail[:max(room, 0)]
+            self._frag_trunc = True
+        return bytes(raw + tail).decode("utf-8", "replace")
+
     _SNAP_FIELDS = ("_mode", "_line", "_held_ws", "_cmd", "_punt_cause", "_punt_cmd", "_withheld",
-                    "_punt_typed", "_in_paste", "_forced_busy", "_replay_inexact")
+                    "_punt_typed", "_in_paste", "_forced_busy", "_replay_inexact", "_frag", "_frag_trunc")
 
     def snapshot_line(self) -> Dict[str, Any]:
         """An opaque copy of the tap's line state (for the dialog-keystroke rule: keys typed while a
@@ -502,6 +560,7 @@ class OperatorInputTap:
                     i += len(PASTE_END)
                     continue
                 self._punt_typed = True   # pasted content is on the line
+                self._frag_add(bytes([b]))
                 out.append(b)
                 i += 1
                 continue
@@ -577,6 +636,7 @@ class OperatorInputTap:
                 self._line.append(b)
             elif self._mode == _PUNT and b >= 0x20 and b != 0x7F:
                 self._punt_typed = True   # fix pass 2: text typed after the punt
+                self._frag_add(bytes([b]))
             i += 1
         self._forward(out)
 
@@ -634,6 +694,7 @@ class OperatorInputTap:
                 self._line += seq.text
             elif self._mode == _PUNT:
                 self._punt_typed = True   # fix pass 2: an encoded text key after the punt
+                self._frag_add(bytes(seq.text))
             return end
         if act == _ACT_SUBMIT:
             self._forward(out)
@@ -672,8 +733,10 @@ class OperatorInputTap:
         """Punt out of command mode: the held bytes go to the child as typed."""
         intended = self._intended_command()
         out += self._cmd
+        held_cmd = bytes(self._cmd)
         self._cmd = bytearray()
         self._punt(cause)
+        self._frag_add(held_cmd)   # (F7): the held text now sits in the child's prompt; the fragment keeps it
         self._punt_cmd = intended
         if intended is not None:
             self.feedback(f"\\{intended} NOT processed ({self._punt_cause}): the text was passed to the "
@@ -1012,7 +1075,8 @@ def _match_terminal_report(data: bytes, i: int) -> int:
     """Byte length of a COMPLETE terminal-report escape sequence starting at the
     ESC ``data[i]``, else 0. Recognizes the keystroke-unambiguous CSI reports
     (focus in/out ``I``/``O``, DA/DA2 ``c``, DSR ``n``, DECRPM ``$y``), bounded
-    OSC (``ESC ] … ST/BEL``) and bounded DCS (``ESC P … ST/BEL``). Conservative by
+    OSC (``ESC ] … ST/BEL``), bounded DCS (``ESC P … ST/BEL``) and bounded APC
+    (``ESC _ … ST/BEL``). Conservative by
     design: cursor/editing CSIs, keystroke-ambiguous finals (``u``/``m``/``R``) and
     any incomplete/unknown sequence return 0 so the caller keeps the safe punt."""
     n = len(data)
@@ -1044,6 +1108,11 @@ def _match_terminal_report(data: bytes, i: int) -> int:
     if c1 == 0x5D:  # ']' -> OSC
         return _scan_string_terminated(data, i, i + 2)
     if c1 == 0x50:  # 'P' -> DCS
+        return _scan_string_terminated(data, i, i + 2)
+    if c1 == 0x5F:  # '_' -> APC: the kitty graphics query reply ESC _ G i=31;OK ST (Claude Code 2.1.314
+        # solicits it). Unrecognised, it punted as "esc-prefix _" and its body counted as typed text, so an
+        # EMPTY prompt read partial until the next Enter (
+        # invariant-apc-reply-2026-10-31). A bare ESC _ (legacy Alt+_) has no terminator and still punts.
         return _scan_string_terminated(data, i, i + 2)
     return 0
 

@@ -107,6 +107,19 @@ def _requires_operator(request: Any) -> bool:
     return isinstance(name, str) and name in OPERATOR_TOOLS
 
 
+#: Path of the identity probe the go-live smoke uses (tools/golive_smoke.py ``hub-mcp-port``).
+HUB_IDENTITY_PATH = "/hub-identity"
+HUB_IDENTITY_SERVER = "gnomon-hub"
+HUB_IDENTITY_SCHEMA = "gnomon.hub-identity/1"
+
+
+def hub_identity_digest(hub_instance_id: str) -> str:
+    """What a hub says about itself on :data:`HUB_IDENTITY_PATH`: a digest of its ``hub_instance_id``, never the id
+    (the id is published only in the owner-only rendezvous.json; whoever reads that file can recompute this, anyone
+    else on the loopback learns nothing usable). Hub-port delta Diamond P2-3."""
+    return hashlib.sha256(b"gnomon-hub-identity:" + str(hub_instance_id).encode("utf-8")).hexdigest()[:32]
+
+
 class Hub:
     def __init__(
         self,
@@ -369,6 +382,22 @@ class Hub:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802 (stdlib name)
+                # The ONLY GET route: an identity probe that needs no caller binding and exposes no tool or session.
+                if self.path != HUB_IDENTITY_PATH:
+                    # Every other GET answers exactly as before this route existed (the stdlib 501 for a verb the
+                    # handler lacks), so /hub-identity is the only behaviour change on the hub (delta-2 P2-2).
+                    self.send_error(501, "Unsupported method (%r)" % self.command)
+                    return
+                if hub.caller_binding:
+                    ok, why = host_origin_ok(self.headers.get_all("Host"), self.headers.get_all("Origin"),
+                                             hub.mcp_port)
+                    if not ok:
+                        self._send_json(403, {"error": f"request refused: {why}"})
+                        return
+                self._send_json(200, {"schema": HUB_IDENTITY_SCHEMA, "server": HUB_IDENTITY_SERVER,
+                                      "identity": hub_identity_digest(hub.hub_instance_id)})
 
             def do_POST(self) -> None:  # noqa: N802 (stdlib name)
                 if self.path.rstrip("/") not in ("/mcp", ""):

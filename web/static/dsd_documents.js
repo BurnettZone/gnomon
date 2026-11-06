@@ -13,7 +13,7 @@
  * shows its warning loudly.
  *
  * UMD: window.GmDsdDocs in the browser, module.exports under node
- * (tests/test_web_dsd_documents.py). The DOM-building function takes the document
+ * ((test not in this release)). The DOM-building function takes the document
  * object as a parameter so the node tests can drive it with a tiny stub.
  */
 (function (root, factory) {

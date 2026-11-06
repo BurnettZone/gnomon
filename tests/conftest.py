@@ -99,6 +99,21 @@ def _gm_no_network(monkeypatch):
     yield
 
 
+# -- TestClient's default Host is a loopback name: the app refuses any other Host on /api routes, so the web tests run with that check ON.
+try:
+    from starlette import testclient as _starlette_testclient
+except ImportError:      # core install: no starlette, no web tests
+    _starlette_testclient = None
+if _starlette_testclient is not None:
+    _ORIG_TESTCLIENT_INIT = _starlette_testclient.TestClient.__init__
+
+    def _loopback_default_init(self, app, *args, **kwargs):
+        if not args and "base_url" not in kwargs:
+            kwargs["base_url"] = "http://127.0.0.1:8770"
+        _ORIG_TESTCLIENT_INIT(self, app, *args, **kwargs)
+
+    _starlette_testclient.TestClient.__init__ = _loopback_default_init
+
 # ---- Fixtures below are copied from the internal suite's conftest (isolation of the harness, flags, presence proof and the
 # ---- deployment-data root), so more of its tests can run here. Edits: none except the two constants right below.
 def _ancestor_pids():
@@ -172,7 +187,7 @@ def _gm_isolation(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(al, "_socket_query", guarded_query)
 
     # X13 S2 Diamond F9: a test must not read the LIVE feature flags. flags.flag() with no injected config reads the machine
-    # config store (~/zerosession/config.json); relaunch.main() does so for workspace_scope_core, so the day that flag is ON
+    # config store (the machine config file); relaunch.main() does so for workspace_scope_core, so the day that flag is ON
     # live, every relaunch test would acquire a bundle rail. Pin the default store to an ABSENT file (every flag at its registry
     # default). A test that wants a flag passes ``config=`` or monkeypatches ``flags._config_store`` itself (applied after this).
     from gnomon import flags as _flags

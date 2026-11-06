@@ -19,7 +19,7 @@
  * double-click on an id selects). A sentence is never glued together; a bare hex inside a sentence is not an id.
  * Whether the id EXISTS is decided by the caller against the store (exact match only).
  *
- * UMD: window.GmDsdIdLookup in the browser, module.exports under node (tests/test_web_dsd_id_lookup.py).
+ * UMD: window.GmDsdIdLookup in the browser, module.exports under node ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

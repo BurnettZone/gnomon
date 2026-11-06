@@ -20,7 +20,7 @@ found at ``feature_event(`` / ``emit_hook*(`` call sites, resolved through the c
 functions above, plus any call whose first argument is NOT one of those forms (``dynamic``: a
 violation of). The scan lives in :mod:`gnomon.feature_scan`
 (NOT here): it reaches into the hub package, and the harness (which imports THIS module) must not
-acquire the hub / DSD code as a dependency (the session build stamp's scope, tests/test_bstamp_session_scope.py).
+acquire the hub / DSD code as a dependency (the session build stamp's scope, (test not in this release)).
 
 Neutral (g3): feature ids are generic Gnomon feature names.
 """
@@ -203,6 +203,13 @@ for _path in ("/api/guard-start-failures", "/guard-banner-ui/{name}"):
         else:
             WEB_NO_EVENT[(_m, _path)] = "a banner route called with a method it does not serve (404/405): not a user action"
 del _path, _m
+# --- the Team Room (team_room), slice S1a lane A3: the lights address is polled (by the room's strip and by the LED array), so no event.
+for _m in _APPS_ALL_METHODS:
+    if _m == "GET":
+        WEB_NO_EVENT[(_m, "/api/team-room/lights")] = "polled by the room's status strip and the LED array on a timer; no user action"
+    else:
+        WEB_NO_EVENT[(_m, "/api/team-room/lights")] = "a room route called with a method it does not serve (404/405): not a user action"
+del _m
 # the id-lookup beacon is registered for every method (flag OFF: 404 for all, never a revealing 405)
 for _m in _APPS_ALL_METHODS:
     if _m != "POST":

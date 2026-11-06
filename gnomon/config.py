@@ -127,7 +127,7 @@ LEGACY_FOLDERS = {"sessions_root": "sessions", "agents_root": "agents", "transcr
 def folder_default(key: str, home: Optional[str] = None) -> str:
     """One of the three folder roots (``sessions_root``, ``agents_root``, ``transcript_archive_root``): the roots file's key when a roots
     file is in play, else the legacy folder under the legacy data root. EVERY reader gets these folders here, never by joining a name
-    onto a root (round-2 ruling; ``tests/test_x13s3_folder_roots.py``)."""
+    onto a root (round-2 ruling; ``(test not in this release)``)."""
     from . import roots
 
     r = _adopted_roots(home)
@@ -522,6 +522,17 @@ class ConfigStore:
                 out.append(n)
         return out
 
+    def security_flags_turned_on(self, config: GnomonConfig) -> List[str]:
+        """the flags of ``flags.ENABLE_NEEDS_PRESENCE_FLAGS`` that are effectively OFF in the file now and ON in ``config``."""
+        from . import flags as _flags
+
+        try:
+            old = self.load()
+        except Exception:  # noqa: BLE001 - an unreadable file reads as the defaults (these flags OFF)
+            old = GnomonConfig()
+        return [n for n in _flags.ENABLE_NEEDS_PRESENCE_FLAGS
+                if not _flags.flag(n, config=old) and _flags.flag(n, config=config)]
+
     def save(self, config: GnomonConfig, *, presence_grant: Any = None) -> str:
         """Persist ``config`` atomically; returns the written path.
 
@@ -530,13 +541,19 @@ class ConfigStore:
         library writer must not be a way round the Config tab's presence check). Turning one ON, and every other
         change, is free."""
         off = self.security_flags_turned_off(config)
-        if off:
+        # a flag of flags.ENABLE_NEEDS_PRESENCE_FLAGS is turned ON only with the same kind of grant, its name bound as
+        # "on:<name>" (so a grant for turning something OFF cannot be spent on turning it ON). ONE grant covers the whole change, so a
+        # save that does both needs the grant for the combined list; with none of these flags changing, ``names`` is just ``off``.
+        on = self.security_flags_turned_on(config)
+        names = list(off) + ["on:" + n for n in on]
+        if names:
             from . import human_confirm as _hc
 
-            if not _hc.consume_grant(presence_grant, _hc.change_digest(off)):
+            if not _hc.consume_grant(presence_grant, _hc.change_digest(names)):
                 raise PresenceRequired(
-                    f"refusing to turn the security setting(s) {', '.join(off)} OFF without a passed human-presence "
-                    f"check (use the dashboard's Configuration tab); nothing was written")
+                    (f"refusing to turn the security setting(s) {', '.join(off)} OFF " if off else "")
+                    + (f"refusing to turn the security setting(s) {', '.join(on)} ON " if on else "")
+                    + "without a passed human-presence check (use the dashboard's Configuration tab); nothing was written")
         os.makedirs(os.path.dirname(self._path), exist_ok=True)
         tmp = self._path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:

@@ -50,7 +50,7 @@ _SELF_NOTE = (
 )
 
 #: The _SELF_NOTE wording for sync_my_skills, written out as a CONSTANT (no call at import time: this module is in
-#: every hook's import closure, g48e r3). tests/test_x49_sync_my_skills.py pins it equal to the derived text.
+#: every hook's import closure, g48e r3). (test not in this release) pins it equal to the derived text.
 _SELF_NOTE_SYNC_CALLER = (
     "SELF-SCOPED: the CALLER is this session (identity and corpus are resolved by the harness, never an argument) "
     "(the harness proxy that hosts you); "
@@ -98,7 +98,12 @@ TOOLS: List[Dict[str, Any]] = [
             "(nothing typed) while the operator has a partially typed line, until they "
             "submit or clear it, or have made no keystroke for 10 minutes; then the harness "
             "saves their text to a file in the session dir, compacts, and puts the text back "
-            "in their input line (NOT sent)."
+            "in their input line (NOT sent). That 10-minute takeover applies ONLY to a line the "
+            "harness reads exactly. A line it cannot read exactly (cursor or history key, paste, Tab, a \\command in progress, or a "
+            "line marked busy after a dialog) is held until the operator submits or clears it. One exception: a "
+            "line on which nothing was typed is released after 300 s of operator silence, unless it was marked "
+            "busy after a dialog. The refusal says which hold applies (field takeover_blocked in the "
+            "compact-refused record)."
         ),
         "inputSchema": {
             "type": "object",
@@ -726,6 +731,35 @@ def _memory_tool_for(progress: bool) -> Dict[str, Any]:
     return tool
 
 
+#: one trailing sentence each on request_compact and inject, added by :func:`tools_for` ONLY while the flag
+#: clear_line_for_compact_and_exit is ON (flag OFF: the tool list is byte-identical to before; tests/test_owl_slice1 and test_owl_s5 pin it).
+X121_COMPACT_SENTENCE = (
+    " CLEAR-LINE FLAG (clear_line_for_compact_and_exit, ON): this call instead clears the operator's line after saving it to "
+    "operator-line-cleared.jsonl in the session folder, whatever the text and idle time, unless a permission or question box is up "
+    "(or the harness cannot tell), when it is refused dialog-open and nothing is typed. The text is not put back, except a line the "
+    "harness reads exactly after 10 minutes of operator idle time, which is saved and put back as before. The result's "
+    "cleared_operator_line says what was cleared and where; operator_line_save_failed (with ok true) means the compact WAS sent but "
+    "text he typed in the last moments could not be saved yet (the harness keeps it and retries; do not send it again).")
+X121_INJECT_SENTENCE = (
+    " CLEAR-LINE FLAG (clear_line_for_compact_and_exit, ON): an inject whose whole text is '/exit' clears the operator's line after "
+    "saving it to operator-line-cleared.jsonl in the session folder (it is not put back), and is refused dialog-open while a "
+    "permission or question box is up; the result's cleared_operator_line says what was cleared; operator_line_save_failed (with ok true) means the /exit WAS sent "
+    "but text he typed in the last moments could not be saved yet (the harness keeps it and retries).")
+
+
+def _with_clear_line_text(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The tool list with the X121 sentences added, when (and only when) the flag is ON. Never raises: any failure reads OFF."""
+    try:
+        from .line_clear import enabled
+
+        if not enabled():
+            return tools
+    except Exception:  # noqa: BLE001
+        return tools
+    extra = {"request_compact": X121_COMPACT_SENTENCE, "inject": X121_INJECT_SENTENCE}
+    return [dict(t, description=t["description"] + extra[t["name"]]) if t["name"] in extra else t for t in tools]
+
+
 def tools_for(agent_launch: bool, quiesce: bool = False, search_transcript: bool = False,
               restart_service: bool = False, idle_snooze: bool = False, plan_usage: bool = False,
               sync_my_skills: bool = False, dsd_self_verbs: bool = False,
@@ -761,7 +795,7 @@ def tools_for(agent_launch: bool, quiesce: bool = False, search_transcript: bool
             tools = tools + [_wt.OPERATOR_STATUS_TOOL]
     if mail:  # (agent_mail on at launch): four verbs, one flag
         tools = tools + MAIL_TOOLS
-    return tools
+    return _with_clear_line_text(tools)
 
 
 #: tool names, spelled out as a constant (no import at module load: this module is in every hook's import closure, g48e).

@@ -11,7 +11,7 @@
  * access wrapped in try/catch - a blocked/throwing store never breaks the list).
  *
  * UMD: window.GmDsdSections in the browser, module.exports under node
- * (tests/test_web_dsd_sections.py).
+ * ((test not in this release)).
  *
  * Defaults: Pending always open; "Answered <24 hours Ago" open;
  * "Answered Previously" CLOSED (older answered DSDs are rarely re-examined),

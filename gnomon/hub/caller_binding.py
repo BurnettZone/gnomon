@@ -97,7 +97,7 @@ class ToolScope:
     identity_args: Tuple[str, ...] = ()
 
 
-#: THE ONE registry (g60c). Every hub tool appears here; ``tests/test_hub_caller_binding.py`` enumerates it
+#: THE ONE registry (g60c). Every hub tool appears here; ``(test not in this release)`` enumerates it
 #: against the hub's tool surface so a new tool cannot ship unscoped. Scopes per the design's table:
 #: inject / request_compact = operator; context = operator or bound-self; launch_agent = operator (so it is hidden
 #: from agents' tools/list by its scope alone); send_dsd_for_human_review = bound-agent, identity from the binding only; launch_app / terminate_app =

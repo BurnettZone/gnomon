@@ -151,7 +151,7 @@ NAMES = ["data-home", "work-a", "work-b", "web-c", "tools-d", "tools-e", os.path
 
 def test_gnomon_ships_no_extra_document_root_and_the_deployment_table_supplies_them(tmp_path, monkeypatch, put_deploy_data):
     """Owner ruling 2026-10-04 (P7): the deployment's directory names are deploy data (document-roots.json), never code.
-    The neutral default adds none; the real list is staged for the cut-over under ~/gnomon-port-work/reroot/deploy/."""
+    The neutral default adds none; the real list is deployment data and not part of this release."""
     assert D.allowed_relpaths() == ()                               # a fresh install: nothing extra
     put_deploy_data("document-roots", {"relpaths": NAMES})
     assert list(D.allowed_relpaths()) == NAMES

@@ -1,7 +1,7 @@
 """The ONLY mail-backend surface the verbs may use.
 
 There is deliberately NO send method here (no ``send_message``, no ``send_draft``): the verbs are built
-against this ABC, so a verb cannot send even by mistake. ``tests/test_x53_mail.py`` pins the method set and
+against this ABC, so a verb cannot send even by mistake. ``(test not in this release)`` pins the method set and
 checks that no name containing "send" exists on it, and that ``service`` only ever calls these methods.
 
 A message is a NORMALISED dict (the backend does the Gmail-payload parsing):

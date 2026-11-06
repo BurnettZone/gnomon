@@ -19,7 +19,7 @@
 #   when    = [names]   optional, from the closed set of predicates implemented in code
 #   [verbs.<name>.targets.<id>]     optional per-target override (any subset of the keys above)
 #
-# GUARD (tests/test_x30_verb_policy.py): every verb the harness exposes, enumerated from the
+# GUARD ((test not in this release)): every verb the harness exposes, enumerated from the
 # code (self-verbs, hub MCP tools, operator commands), MUST have an entry here, even if it is
 # just `others = "allow"`.  A new verb without an entry fails the suite, and must also be added to
 # REQUIRED_VERBS in verb_policy.py.

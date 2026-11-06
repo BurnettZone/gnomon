@@ -49,18 +49,27 @@ class FlagSpec:
 #: The flag registry. Every roadmap-cited flag (``- flag:`` in
 #: the roadmap) is registered here, default OFF, except
 #: the two display features that shipped ON before flags existed (4D, X2).
-#: ``tests/test_rmx6_flags.py`` re-greps the roadmap, so a new cited flag that is
+#: ``(test not in this release)`` re-greps the roadmap, so a new cited flag that is
 #: not registered here fails the suite.
 #: SECURITY flags (confirm-proof fix round, audit F1). They are default ON; turning one OFF through the Config tab
 #: needs a passed human-presence check, an agent write to the machine config is denied by the harness deny layer, and
 #: the server shows a visible warning (startup line + dashboard banner) while either is OFF. Anything that later adds
 #: a security-relevant flag adds its name HERE (checklist g82).
-SECURITY_FLAGS: tuple = ("confirm_proof", "dsd_submit_proof")
+#: (Q7, the operator's, g82): whether ``refuse_built_rm_target`` joins SECURITY_FLAGS. ONE constant, set by the product owner at land;
+#: False = not a member (the build default). A member must default ON (g82) and then turning it OFF in the Config tab needs the presence check
+#: and the server warns while it is OFF.
+X100_IN_SECURITY_FLAGS: bool = False
+SECURITY_FLAGS: tuple = ("confirm_proof", "dsd_submit_proof") + (("refuse_built_rm_target",) if X100_IN_SECURITY_FLAGS else ())
 #: security settings that are TOP-LEVEL keys of the machine config, not entries of its ``flags`` block (so not in
 #: KNOWN_FLAGS and never read through :func:`flag`). They follow the same g82 rules as SECURITY_FLAGS: default ON, turning one OFF
 #: needs the presence check (``ConfigStore.save``), an agent write to the machine config is denied by the harness deny layer, and
 #: the server shows a warning while one is OFF. ``guard_fail_closed``: the deny guard refuses when it cannot start.
 SECURITY_SETTINGS: tuple = ("guard_fail_closed",)
+#: security flags that ship default OFF and go ON only on the operator's word with a presence check (the mirror of
+#: SECURITY_FLAGS, which are ON by default and need the check to go OFF). Membership here is NOT membership of SECURITY_FLAGS: g82
+#: makes a SECURITY_FLAGS member default ON and shows a warning banner while it is OFF, which would change today's page for a flag
+#: that ships OFF. ``ConfigStore.save`` refuses to turn one of these ON without a presence grant for exactly that change.
+ENABLE_NEEDS_PRESENCE_FLAGS: tuple = ("box_by_screen",)
 
 KNOWN_FLAGS: Dict[str, FlagSpec] = {
     # shipped features (default ON — they were live before this registry)
@@ -83,7 +92,7 @@ KNOWN_FLAGS: Dict[str, FlagSpec] = {
         "with otel export on, also export user prompt TEXT (OTEL_LOG_USER_PROMPTS=1).", False),
     "build_stamp": FlagSpec("build/version stamp + stale-build chip.", False),
     "auto_golive_smoke": FlagSpec("golive_smoke runs automatically on hub start (read-only check; shipped ON).", True),
-    "quiescent_state": FlagSpec("task-done -> quiescent stall state.", False),
+    "quiescent_state": FlagSpec("task-done -> quiescent stall state. Default ON (reviewed).", True),
     "idle_snooze": FlagSpec(
         "the idle_snooze self-verb (tap = delay the idle nudge 60 min; tap again = asked; "
         "confirm = no idle/stall/resume nudges until the operator returns or new work arrives). Default OFF "
@@ -99,7 +108,14 @@ KNOWN_FLAGS: Dict[str, FlagSpec] = {
         "Deny guard cannot start (the operator's selection, D1 of his DSD), slice 1: a red banner on every dashboard tab while the "
         "deny guard's start-up failure log has a line from the last 24 hours (the count and the newest time), shown also, with its reason, "
         "when the log cannot be read; it clears by itself 24 hours after the newest line. OFF = today's page and routes, byte-identical. "
-        "Default OFF until the Diamond passes; the architect flips it.", False),
+        "Default OFF until the Diamond passes; the product owner flips it.", False),
+    "team_room": FlagSpec(
+        "(the Team Room), slice S1a lane A3: the room's routes, starting with the four lights' JSON address "
+        "(GET /api/team-room/lights: per live agent, ids and on/off/unknown states for DSD, Waiting, Gated and Attention; "
+        "no conversation or other text; opaque agent-<n> and ws-<n> indexes for a confidential workspace). OFF = every room "
+        "route answers exactly as an unknown route does (404, every method). Default ON: it changed from OFF in the land commit "
+        "after a Diamond that exercised the flag-ON path and on the operator's "
+        "word of 2026-11-03. Set team_room to false in the machine config to turn it off.", True),
     "sync_my_skills": FlagSpec(
         "the sync_my_skills self-verb (an agent turns its own corpus's skill-projection PROC "
         "nodes into ~/.claude/skills/<name>/ launchers: dry run first, own corpus only, collisions refused, "
@@ -151,7 +167,7 @@ KNOWN_FLAGS: Dict[str, FlagSpec] = {
         "only with a matching pending-launch record (0600, machine-local), checks Host/Origin on /mcp, "
         "and publishes binding: on in rendezvous.json. Default OFF = today's hub, byte-identical. No Config-tab "
         "row (g56) until it is Diamond-reviewed and goes live with the relaunch.", False),
-    "search_transcript_verb": FlagSpec("search_transcript self-verb.", False),
+    "search_transcript_verb": FlagSpec("search_transcript self-verb. Default ON (reviewed).", True),
     "plan_usage_verb": FlagSpec(
         "slice 1: the plan_usage self-verb (read-only). The statusline write and "
         "harness.plan_usage.read() are NOT flagged.", False),
@@ -209,8 +225,8 @@ KNOWN_FLAGS: Dict[str, FlagSpec] = {
         "emitting and indexing.", True),
     "dsd_id_lookup": FlagSpec(
         "the DSD tab gets a box to open any DSD by its id (typed or pasted; spaces, quotes, capitals and "
-        "a DEC-DSD-... answer id are cleaned up). Pending opens as a form, answered read-only. Default OFF until "
-        "its review passes; the toggle is in the Configuration tab (Harness / advanced).", False),
+        "a DEC-DSD-... answer id are cleaned up). Pending opens as a form, answered read-only. Default ON (its review "
+        "passed); the toggle is in the Configuration tab (Harness / advanced).", True),
     "hook_noop_events": FlagSpec(
         "with feature_events ON, also record a no-op event (outcome noop) when a hook point "
         "fires and no consumer is attached. Default OFF; turn it ON to check, before a release or over a day of use, that every hook point has a consumer. "
@@ -295,7 +311,18 @@ KNOWN_FLAGS: Dict[str, FlagSpec] = {
         "my_dsds (their decisions and your answers), withdraw_dsd and replace_dsd (only their own, only while still pending; "
         "the record is kept and your Decisions tab shows it as withdrawn or replaced). Each call acts as the agent that makes it "
         "and cannot name another. A running session gets the calls at its next launch. With it OFF the calls do not exist. "
-        "Default OFF. Read from the machine config when a session launches and again at each call.", False),
+        "Default ON (the operator's choice). Read from the machine config when a session launches and again at each call.", True),
+    "dsd_engine_adapter": FlagSpec(
+        "Your Decisions tab saves answers through the standalone decision engine instead of Gnomon's own answer code, and agents' "
+        "decisions are filed through it. What you see and the files written stay the same, except that each answer you save "
+        "from the tab gains one line on its first node, recorded-via, reading web-presence-check. That label means the in-tab "
+        "check passed (recent keyboard or mouse activity reported by the page). It is not proof of a person: a script on this "
+        "machine can fabricate that report and earn the label. If you save an answer to a decision that is already answered, "
+        "it is refused instead of replacing the first, and a comment that cannot be stored is refused with a message instead "
+        "of an error. Listing, opening and browsing decisions stay Gnomon's own. If the engine package is not installed, is a "
+        "different API version, or is a build without what Gnomon needs, Gnomon's own code runs whatever this says (a line is "
+        "written to the log). Filing takes effect when the web job starts; saving takes effect at the next save. With it OFF "
+        "everything is exactly as before. Default OFF. Read from the machine config at each save.", False),
     "app_activity_presence": FlagSpec(
         "idle messages say which registered app you are active in. With it ON, the web job asks each running "
         "app that declares an activity_path (and whose port is held by the process Gnomon started) every 10 seconds when "
@@ -312,12 +339,45 @@ KNOWN_FLAGS: Dict[str, FlagSpec] = {
         "needs the alerts flag to DELIVER the alert and the modal_hold flag to see the prompt close; with alerts OFF the "
         "badge and the session-log events still appear. It is on by default by the operator's choice, made after its review passed); turn it off here or with flags.waiting_on_operator_alert false in the machine "
         "config. Machine config only; a running harness reads it at its next launch.", True),
+    "box_by_screen": FlagSpec(
+        "(a SECURITY flag, default OFF; ON only on the operator's word, with a presence check): the harness knows a "
+        "permission box is up by reading a rendered virtual screen of the session's terminal output (pyte), instead of the "
+        "painted-words hint. ON: no harness line is typed while the box is up, or while the harness cannot tell whether it is, "
+        "and not until the screen has shown no box for 3 seconds; a session whose renderer cannot be imported is refused at "
+        "launch, loudly. OFF: exactly today's check, byte for byte, and pyte is never imported. Machine config only; a running "
+        "harness reads it at its next launch. The Config tab has a row for it.", False),
+    "clear_line_for_compact_and_exit": FlagSpec(
+        "when an agent asks to compact, or types /exit for itself, and you have left text on that agent's input "
+        "line, the harness saves your text to a file (operator-line-cleared.jsonl in that session's folder), clears the line and "
+        "goes ahead, instead of waiting for you to press Enter. A line it cannot read exactly (a mouse click, a cursor key, a "
+        "paste) is saved as far as it knows it and marked not exact. It never does this while a permission or question box is "
+        "up, or when it cannot tell whether one is: then it types nothing, clears nothing and tells the agent to answer the box "
+        "first. It says in the log, to the agent and in your terminal what it cleared and where. Your own typed /compact and /exit, "
+        "and every other sender, are untouched. With it OFF everything is exactly as before. Default OFF until the review passes "
+        "and the box check has its answer. Read from the machine config at each use.", False),
+    "refuse_built_rm_target": FlagSpec(
+        "the command guard refuses a recursive delete (rm -r, rm -rf, rm --recursive) whose target is built from a "
+        "variable (\"$SCRATCH/ledger\"), from a command substitution, or whose targets are fed in by xargs, parallel or find -exec. "
+        "The refusal tells the agent to write the folder's full literal path instead, or to leave it in place and say so. Literal "
+        "paths, deletes that are not recursive, wildcards, $HOME and $PWD, and ${VAR:?} forms are NOT refused by this version. "
+        "With it OFF the guard decides exactly as before and only records, after the verdict, what it would have refused. If the "
+        "machine config exists but cannot be read, the flag reads OFF and the guard records that. Read by the guard itself from "
+        "the machine config on every command. Default OFF until the Diamond passes.", False),
     "workspace_scope_core": FlagSpec(
         "S2: the workspace scope core (gnomon.workspace: the I9 tier-0..3 stamping library, "
         "the typed writers for items and topics, the relaunch bundle written at launch and read by gnomon-relaunch, "
         "the restrictive-on-skip settings resolver and the alert event log). With it OFF nothing is written and "
         "no launch, relaunch or settings path changes. Default OFF; turning it ON needs the S3 cutover's "
         "scaffold (machine.json, a role definition under its home workspace) and is the pilot's go.", False),
+    "config_flags_watch": FlagSpec(
+        "the web job watches the flags in the machine config every 60 seconds and raises ONE alert when a flag you "
+        "set disappears or changes value, when the whole flags section goes, or when an old-format flags key appears (the alert "
+        "names each change and when it was noticed). A change you make in the Configuration tab raises no alert; a hand edit does. "
+        "It reads the file and never writes it. It uses the alert service, but its alert shows even while the alerts flag is OFF "
+        "(your decision, for this one alert source only), so losing the alerts flag itself does not hide the loss. Once it has "
+        "been on, it stays on if its own key vanishes from the file (the web job remembers the last value it saw); only an "
+        "explicit false turns it off. Default ON: it was switched on at its land, after a Diamond that ran it ON "
+        "(your decision). A hand edit of this key takes effect at the next web job start.", True),
 }
 
 

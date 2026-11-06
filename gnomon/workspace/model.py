@@ -3,7 +3,7 @@
 ones the S1 scaffold writes: :func:`convert.write_scaffold`).
 
 I6: this is WORKSPACE CONFIG. A machine safety path (alerts, relaunch, wind-down, bootstrap jobs, attention state)
-must NEVER import or call anything here; ``tests/test_x13s2_safety_paths.py`` enforces that with an import check
+must NEVER import or call anything here; ``(test not in this release)`` enforces that with an import check
 and a file-access trace. Only ordinary work (writers, launch) loads the model.
 
 Reads only; nothing in this module writes. A missing or malformed file raises :class:`ModelError` (loud stop).

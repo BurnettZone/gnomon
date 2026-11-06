@@ -1429,19 +1429,37 @@
       dsdForm = null;           // so the render below does not re-save it
       const injectBit = result.injected
         ? "root " + result.root_node_id + " injected to the agent."
-        : "agent not live — inject skipped; it will pull " + result.root_node_id +
-          " from the graph.";
+        : result.notice_queued
+          ? "a notice is queued for the agent; it is delivered when the agent next connects (root " +
+            result.root_node_id + ")."
+          : "agent not live and no notice queued — it will pull " + result.root_node_id +
+            " from the graph.";
       let extra = "";
       if (result.live && result.live.live === false) extra = "\n⚠ " + result.live.banner;
+      if (result.note) extra += "\n⚠ " + result.note;      // e.g. the post-save live check could not run
       renderDetailMessage(
-        "Answer saved + queryable. Minted " + result.minted_node_ids.length +
-        " node(s); " + injectBit + extra);
+        (result.note ? "Answer saved." : "Answer saved + queryable.") + " Minted " +
+        result.minted_node_ids.length + " node(s); " + injectBit + extra);
       toast("DSD answer saved for " + dsdId);
     } else {
       // ⛔ SERVER-SIDE gate refusal (completeness / escape-hatch / single-select).
       const failures = (result.gate_failures || []).join("\n");
+      // The heading is read from `saved` (is the answer in the graph?), so a message that says the answer IS saved
+      // is never headed "Save refused:". An older server / another round-trip sends no `saved`: the old heading.
+      const head = { yes: "Saved, but not finished:", no: "Not saved:", unknown: "May be partly saved:" }[result.saved] ||
+        "Save refused:";
+      if (result.finished) {
+        // The record is now ANSWERED from the saved answer: no retry is invited. His typed edit is shown (and its
+        // draft left in storage) labelled as the edit that was not saved, so it is not lost.
+        const sel = currentSelections();
+        const typed = Object.keys(sel).filter((k) => (sel[k].comment || "").trim())
+          .map((k) => k + ": " + sel[k].comment).join("\n");
+        renderDetailMessage("Your edit was not saved:\n" + result.message +
+          (typed ? "\nThe edit that was not saved (kept so you can copy it):\n" + typed : ""), true);
+        return;
+      }
       renderDetailMessage(
-        "Save refused:\n" + result.message + (failures ? "\n" + failures : "") +
+        head + "\n" + result.message + (failures ? "\n" + failures : "") +
         "\nYour answers are kept as a draft — reopen this DSD to continue.", true);
     }
   }
@@ -1586,6 +1604,19 @@
         "Machine-specific settings so one build runs on any machine. Persisted to " +
         data.store_path + (data.config_exists ? "" : " (no file yet — showing defaults)") +
         ". Root changes apply on next app start; other changes on the next launch.";
+      // Team Room S1a (spec 5.7 "Stated limit"): the server sends network_note ONLY when this page came over the LAN listener.
+      let netNote = document.getElementById("config-network-note");
+      if (data.network_note) {
+        if (!netNote) {
+          netNote = document.createElement("div");
+          netNote.id = "config-network-note";
+          netNote.className = "gm-config-note";
+          note.insertAdjacentElement("afterend", netNote);
+        }
+        netNote.textContent = data.network_note;
+      } else if (netNote) {
+        netNote.remove();
+      }
       cfgState.fields = data.fields || [];
       cfgState.fieldByKey = {};
       cfgState.values = {};

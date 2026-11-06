@@ -7,7 +7,7 @@
  *   groupItems(items, by, tab, rosterProps) -> [{key, label, note, items}]   the grouped master list
  *   detailModel(node, tab)                  -> {chips, lede, chipList, featured, rest, restHeading}
  *
- * UMD: window.GmCorpusTabs in the browser, module.exports under node (tests/test_x13s5_3_corpus_tabs.py).
+ * UMD: window.GmCorpusTabs in the browser, module.exports under node ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

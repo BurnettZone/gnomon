@@ -2,7 +2,7 @@
 
 An agent that writes a procedure (a ``node-kind: skill-projection`` node in ITS OWN corpus) can turn
 it into a ``~/.claude/skills/<name>/SKILL.md`` thin launcher, safely. Guardrails (spec
-design (a)-(e)); each has a test in ``tests/test_x49_sync_my_skills.py``:
+design (a)-(e)); each has a test in ``(test not in this release)``:
 
 (a) SCOPE. The corpus is mapped from the CALLING session's identity (resolved by the harness, never
     an argument) through its profile (``skill_corpus``); an unknown mapping is a refusal. The reader

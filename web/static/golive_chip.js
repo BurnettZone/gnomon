@@ -13,7 +13,7 @@
  *                     detail). Rendered by app.js with textContent only.
  *
  * UMD: window.GmGoliveChip in the browser, module.exports under node
- * (tests/test_rm1d_golive_on_start.py).
+ * ((test not in this release)).
  */
 (function (root, factory) {
   "use strict";

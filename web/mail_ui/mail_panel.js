@@ -9,7 +9,7 @@
  *
  * Every dynamic value (incl. message subjects, which are EXTERNAL text) is set with textContent: no HTML strings.
  * The pure builders (buildStatus, buildActivityRows, parseConfigForm) have no DOM and are tested under node
- * (tests/test_x53_mail.py). Design tokens come from styles.css (macOS dark, system sans, no monospaced fonts).
+ * ((test not in this release)). Design tokens come from styles.css (macOS dark, system sans, no monospaced fonts).
  *
  * UMD: window.GmMailPanel in the browser, module.exports under node.
  */

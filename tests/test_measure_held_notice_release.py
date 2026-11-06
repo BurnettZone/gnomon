@@ -8,8 +8,7 @@ purpose the day a positive read of "closed" exists.
 These tests MEASURE; they do not assert a wish. Each one states what the harness's own view is (the real ModalGuard fed what
 a real terminal would paint, the real DsdNoticeInbox on a fake clock) and what happens. Where a test shows a notice being
 released while a dialog is, by the test's construction, still open, that is the exposure, recorded as a passing assertion
-about TODAY's behaviour so the day it is fixed the test must be changed on purpose. The write-up is
-~/gnomon-port-work/MEASURE-held-notice-release-2026-10-05.md.
+about TODAY's behaviour so the day it is fixed the test must be changed on purpose. The write-up is not part of this release.
 
 Doubles: no terminal. The "dialog is open" fact is the test's own premise (it paints the bytes); the harness only ever sees the
 bytes and the transcript file, exactly as in production.

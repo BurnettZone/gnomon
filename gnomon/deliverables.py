@@ -72,7 +72,7 @@ EXTENSION POINTS (the standing order; proposed checklist text in the build repor
 * Subagent transcript readers (rule proposed for the checklist): the path is DERIVED from the D40
   ``transcript_path`` (``discover_subagent_files``), never taken from an argument; Read state is kept
   PER AGENT CHAIN; the layout (``subagents/agent-*.jsonl``, ``workflows/wf_*``) is a Claude Code
-  internal, re-verified against ``tests/test_rm4a_deliverable_ledger.py`` on an upgrade.
+  internal, re-verified against ``(test not in this release)`` on an upgrade.
 * ``WRITE_TOOLS`` / ``READ_TOOLS`` — the closed tool-name -> input-key maps. A new
   Claude Code file-writing tool must be added here (and to a test) or its output is
   invisible to the ledger.
