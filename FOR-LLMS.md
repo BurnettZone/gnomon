@@ -23,26 +23,26 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - solution-agent-behaviour-review: every change is reviewed by someone who did not write it
 - problem-synthesis: what a decision needs is scattered across many documents
 - solution-synthesis: decisions, specs and the links between them form one graph that factlattice-engine can follow, so an agent can gather what bears on a choice
-- design-principles: https://github.com/740Dave/gnomon/blob/main/docs/design-principles.md
+- design-principles: https://github.com/BurnettZone/gnomon/blob/main/docs/design-principles.md
 - design-principles-covers: pillars of outstanding teams (among them compelling purpose, psychological safety, complementary strengths between the human and the agents) and the principles of the pilot's experience
 - source: README.md between the gnomon-platform-opening markers, "Why Gnomon Exists"
 
 ### [GP-GNOMON-ENGINE] Gnomon engine
 
 - part-of: [GP-PLATFORM]
-- repository: https://github.com/740Dave/gnomon
+- repository: https://github.com/BurnettZone/gnomon
 - role: the heart of the platform
 - required: for the full experience of the platform
 - provides: the harness that runs the team, and the web dashboard the pilot uses to lead it
 - status: draft release
 - includes-decisions: the Gnomon engine ships its own decision-support documents (gnomon/dsd/); the Decision engine is the same capability as a standalone project
 - source: README.md between the gnomon-platform-opening markers, "The projects that make up the Gnomon Platform", Gnomon engine row
-- source-status: README.md of https://github.com/740Dave/gnomon ("Draft. This README is being written for the first public release.") and the header of its docs/design-principles.md (status: draft)
+- source-status: README.md of https://github.com/BurnettZone/gnomon ("Draft. This README is being written for the first public release.") and the header of its docs/design-principles.md (status: draft)
 
 ### [GP-FACTLATTICE-ENGINE] factlattice-engine
 
 - part-of: [GP-PLATFORM]
-- repository: https://github.com/740Dave/factlattice
+- repository: https://github.com/BurnettZone/factlattice
 - service-name: `lts-engine`
 - role: the team's memory and shared knowledge
 - provides: a memory graph agents can query, traverse and update over MCP
@@ -56,30 +56,30 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - status: draft release
 - readme-status: FactLattice 1.0 — DRAFT; notation and four engine layers implemented and tested
 - source: README.md between the gnomon-platform-opening markers, "The projects that make up the Gnomon Platform", factlattice-engine row
-- source-status: README.md of https://github.com/740Dave/factlattice, "Status"
-- source-service-name: README.md of https://github.com/740Dave/factlattice, engine description
+- source-status: README.md of https://github.com/BurnettZone/factlattice, "Status"
+- source-service-name: README.md of https://github.com/BurnettZone/factlattice, engine description
 
 ### [GP-DECISION-ENGINE] Decision engine
 
 - part-of: [GP-PLATFORM]
-- repository: https://github.com/740Dave/decision-engine
+- repository: https://github.com/BurnettZone/decision-engine
 - provides: decision-support documents (DSDs) and the decisions-made graph
 - role: a single, consistent way for multiple agents to ask the pilot for decisions
 - storage: every decision stored persistently in FactLattice files that factlattice-engine can query
 - status: placeholder
 - source: README.md between the gnomon-platform-opening markers, "The projects that make up the Gnomon Platform", Decision engine row
-- source-status: README.md of https://github.com/740Dave/decision-engine, "This repository" ("Coming soon.")
+- source-status: README.md of https://github.com/BurnettZone/decision-engine, "This repository" ("Coming soon.")
 
 ### [GP-GNOMON-PLUGINS] Gnomon plugins
 
 - part-of: [GP-PLATFORM]
-- repository: https://github.com/740Dave/gnomon-plugins
+- repository: https://github.com/BurnettZone/gnomon-plugins
 - kinds: platform-wide plugins and workspace-specific plugins
 - role: a library of optional, platform-wide capability enhancements
 - workspace-plugins: typically developed by users to meet a particular project's needs
 - status: placeholder
 - source: README.md between the gnomon-platform-opening markers, "The projects that make up the Gnomon Platform", Gnomon plugins row
-- source-status: README.md of https://github.com/740Dave/gnomon-plugins, "This repository" ("Coming soon.")
+- source-status: README.md of https://github.com/BurnettZone/gnomon-plugins, "This repository" ("Coming soon.")
 
 ### Which parts of the Gnomon Platform to use: a decision matrix [GP-ADOPTION-MATRIX]
 
@@ -105,7 +105,7 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - row-6-need: an operating system other than macOS
 - row-6-use: [GP-FACTLATTICE-ENGINE] is POSIX: its MCP server, `call` command line and typed writers import the POSIX-only `fcntl` module, so they cannot run on Windows; its optional always-on embedder uses launchd, which is macOS only; the repository records no testing outside macOS; [GP-GNOMON-ENGINE] requires macOS
 - row-6-status: Gnomon engine: macOS only, Windows and Linux support stated as planned in its README; factlattice-engine: not Windows, other POSIX systems untested
-- source: the status and role lines of the project nodes above; README.md of https://github.com/740Dave/gnomon, Requirements; README.md of https://github.com/740Dave/decision-engine, This repository; factlattice/authoring/edit.py of https://github.com/740Dave/factlattice (the fcntl import)
+- source: the status and role lines of the project nodes above; README.md of https://github.com/BurnettZone/gnomon, Requirements; README.md of https://github.com/BurnettZone/decision-engine, This repository; factlattice/authoring/edit.py of https://github.com/BurnettZone/factlattice (the fcntl import)
 <!-- gnomon-platform-lts:end -->
 
 ## [GNE-ENGINE] Gnomon engine
@@ -131,7 +131,7 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - python: 3.12 or later (`requires-python` in `pyproject.toml`)
 - headless-core-dependencies: standard library only
 - dashboard-dependencies: FastAPI and uvicorn, via the `web` extra: `pip install -e '.[web]'`
-- factlattice: optional; imported lazily by the DSD writer and the graph viewer, which report a clear error when it is absent; not on PyPI; install `pip install 'factlattice @ git+https://github.com/740Dave/factlattice'` or this package's `factlattice` extra
+- factlattice: optional; imported lazily by the DSD writer and the graph viewer, which report a clear error when it is absent; not released on PyPI yet; install `pip install 'factlattice @ git+https://github.com/BurnettZone/factlattice'` or this package's `factlattice` extra
 - factlattice-engine: optional MCP server, service name `lts-engine`; used for memory and for rendering agent definitions; ships in the FactLattice repository; runs as `python3 -m factlattice_engine.server`
 - factlattice-engine-wiring: Gnomon expects an `lts-engine` command on `PATH`; add a wrapper script of that name that runs the server
 - default-mcp-servers: `lts-engine`, `gnomon`
