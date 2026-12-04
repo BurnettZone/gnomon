@@ -16,7 +16,7 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - solution-memory-rendering: each agent's definition is rendered at launch with its memory inlined, and a failed expansion is shown loudly
 - problem-ambiguity: given an unclear spec, or too little context, an agent may guess silently
 - solution-ambiguity-document: the agent puts the choice to the pilot as a decision document, with options, tradeoffs and a recommendation
-- solution-ambiguity-answer: the pilot's answer is recorded and delivered back to the agent
+- solution-ambiguity-answer: the pilot's answer is recorded; delivering it back to the agent is the host's job, through the engine's `on_answered` hook; Gnomon, as a host, delivers it as a notice, and the standalone Decision engine delivers nothing itself
 - problem-agent-behaviour: a confident report can rest on a check that never ran
 - solution-agent-behaviour-record: the harness records every action it takes with its source
 - solution-agent-behaviour-status: status is reported from evidence about the live object
@@ -35,7 +35,7 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - required: for the full experience of the platform
 - provides: the harness that runs the team, and the web dashboard the pilot uses to lead it
 - status: draft release
-- includes-decisions: the Gnomon engine ships its own decision-support documents (gnomon/dsd/); the Decision engine is the same capability as a standalone project
+- includes-decisions: the Gnomon engine ships its own decision-support documents (gnomon/dsd/), with withdraw, replace and a web interface; the standalone Decision engine covers creating, reading, listing and answering DSDs, and has no withdraw or replace and no UI
 - source: README.md between the gnomon-platform-opening markers, "The projects that make up the Gnomon Platform", Gnomon engine row
 - source-status: README.md of https://github.com/BurnettZone/gnomon ("Draft. This README is being written for the first public release.") and the header of its docs/design-principles.md (status: draft)
 
@@ -66,9 +66,9 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - provides: decision-support documents (DSDs) and the decisions-made graph
 - role: a single, consistent way for multiple agents to ask the pilot for decisions
 - storage: every decision stored persistently in FactLattice files that factlattice-engine can query
-- status: placeholder
+- status: available; not released on PyPI yet: install with `pip install "dsd-engine @ git+https://github.com/BurnettZone/decision-engine"` (the distribution is `dsd-engine`, the import name `dsd_engine`, the repository `decision-engine`)
 - source: README.md between the gnomon-platform-opening markers, "The projects that make up the Gnomon Platform", Decision engine row
-- source-status: README.md of https://github.com/BurnettZone/decision-engine, "This repository" ("Coming soon.")
+- source-status: README.md of https://github.com/BurnettZone/decision-engine, "Install" (install from a clone or the repository URL; not released on PyPI yet)
 
 ### [GP-GNOMON-PLUGINS] Gnomon plugins
 
@@ -77,9 +77,9 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - kinds: platform-wide plugins and workspace-specific plugins
 - role: a library of optional, platform-wide capability enhancements
 - workspace-plugins: typically developed by users to meet a particular project's needs
-- status: placeholder
+- status: early: the repository holds one plug-in (backup); further plug-ins (print-verbs) are planned
 - source: README.md between the gnomon-platform-opening markers, "The projects that make up the Gnomon Platform", Gnomon plugins row
-- source-status: README.md of https://github.com/BurnettZone/gnomon-plugins, "This repository" ("Coming soon.")
+- source-status: README.md of https://github.com/BurnettZone/gnomon-plugins, "This repository" (lists "backup" as available now and "print-verbs" as planned next)
 
 ### Which parts of the Gnomon Platform to use: a decision matrix [GP-ADOPTION-MATRIX]
 
@@ -89,7 +89,7 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - rule: read the rows in order; use the first row whose need matches; the status column says whether the project can be used today
 - row-1-need: only a structured way for agents to ask a human for decisions, and a record of the answers, without the rest of the platform
 - row-1-use: [GP-DECISION-ENGINE]; it writes plain FactLattice files, and [GP-FACTLATTICE-ENGINE] is optional, for querying them; [GP-GNOMON-ENGINE] also includes this capability, if the whole engine is wanted
-- row-1-status: not available yet: the repository is a placeholder
+- row-1-status: available; not released on PyPI yet: install with `pip install "dsd-engine @ git+https://github.com/BurnettZone/decision-engine"`; to query the answers with factlattice-engine, install `"dsd-engine[engine] @ git+https://github.com/BurnettZone/decision-engine"`, whose extra installs FactLattice from GitHub at a pinned commit
 - row-2-need: only a memory graph agents can query, traverse and write, kept as plain-text files
 - row-2-use: [GP-FACTLATTICE-ENGINE] alone, as a Python library, a command line, or an MCP server registered in an MCP client; no other platform project is needed
 - row-2-status: draft release
@@ -98,7 +98,7 @@ This repository is the Gnomon engine, the harness, local hub and web dashboard w
 - row-3-status: Gnomon engine draft release; factlattice-engine draft release
 - row-4-need: optional extras such as printing, PDF handling or attention lights
 - row-4-use: [GP-GNOMON-PLUGINS], plugins for [GP-GNOMON-ENGINE]
-- row-4-status: not available yet: the repository is a placeholder
+- row-4-status: early: one plug-in (backup) is available; others are planned
 - row-5-need: an agent or model other than Claude Code, for example OpenAI Codex
 - row-5-use: for memory, [GP-FACTLATTICE-ENGINE] today: any MCP client that can launch a local stdio server can query, traverse and write the same graph, with no dependency on Claude Code (see its measured-other-client line); to run the team in a harness, [GP-GNOMON-ENGINE] supports Claude Code only today
 - row-5-status: factlattice-engine: usable from MCP clients that launch local stdio servers, two measured (draft release); Gnomon engine: Claude Code only, Codex support stated as in progress in its README
